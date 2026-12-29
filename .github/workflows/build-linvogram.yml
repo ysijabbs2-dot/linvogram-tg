@@ -6,11 +6,15 @@ on:
 jobs:
   build:
     runs-on: ubuntu-latest
-    timeout-minutes: 90
+    timeout-minutes: 180
+
     steps:
       - name: Free Disk Space
         run: |
-          sudo rm -rf /usr/share/dotnet /usr/local/lib/android/sdk/ndk/* /opt/ghc /opt/hostedtoolcache/CodeQL
+          sudo rm -rf /usr/share/dotnet
+          sudo rm -rf /opt/ghc
+          sudo rm -rf "/usr/local/share/boost"
+          sudo rm -rf "$AGENT_TOOLSDIRECTORY"
           df -h
 
       - name: Checkout linvogram-tg
@@ -24,57 +28,149 @@ jobs:
           distribution: 'temurin'
           java-version: '17'
 
-      - name: Inject API keys & Linvogram branding
+      - name: Cache Gradle
+        uses: actions/cache@v4
+        with:
+          path: |
+            ~/.gradle/caches
+            ~/.gradle/wrapper
+          key: ${{ runner.os }}-gradle-${{ hashFiles('**/*.gradle*', '**/gradle-wrapper.properties') }}
+          restore-keys: |
+            ${{ runner.os }}-gradle-
+
+      - name: Patch API Credentials and Premium Override
         env:
           TG_API_ID: ${{ secrets.TG_API_ID }}
           TG_API_HASH: ${{ secrets.TG_API_HASH }}
         run: |
           python3 - << 'EOF'
-          import os, re, glob
+          import os, re, pathlib
 
-          # 1. Inject BuildVars.java API ID & Hash
-          bv = "TMessagesProj/src/main/java/org/telegram/messenger/BuildVars.java"
-          if os.path.exists(bv):
-              with open(bv, "r", encoding="utf-8") as f:
-                  s = f.read()
-              s = re.sub(r"public static int APP_ID\s*=\s*\d+;", f"public static int APP_ID = {os.environ['TG_API_ID']};", s)
-              s = re.sub(r'public static String APP_HASH\s*=\s*"[^"]*";', f'public static String APP_HASH = "{os.environ["TG_API_HASH"]}";', s)
-              with open(bv, "w", encoding="utf-8") as f:
-                  f.write(s)
-              print("Patched BuildVars.java")
+          api_id = os.environ["TG_API_ID"].strip()
+          api_hash = os.environ["TG_API_HASH"].strip()
 
-          # 2. Rename App Title -> Linvogram
-          for p in glob.glob("TMessagesProj/src/main/res/values*/strings.xml"):
-              with open(p, "r", encoding="utf-8") as f:
-                  txt = f.read()
-              new_txt = txt.replace(">Telegram<", ">Linvogram<").replace(">Telegram Beta<", ">Linvogram<")
-              if new_txt != txt:
-                  with open(p, "w", encoding="utf-8") as f:
-                      f.write(new_txt)
+          bv = pathlib.Path("TMessagesProj/src/main/java/org/telegram/messenger/BuildVars.java")
+          text = bv.read_text(encoding="utf-8")
+          text = re.sub(r"public static int APP_ID = [^;]+;", f"public static int APP_ID = {api_id};", text)
+          text = re.sub(r'public static String APP_HASH = "[^"]*";', f'public static String APP_HASH = "{api_hash}";', text)
+          bv.write_text(text, encoding="utf-8")
+          print("Patched BuildVars.java")
 
-          # 3. Enable client-side Premium override in UserConfig.java
-          uc = "TMessagesProj/src/main/java/org/telegram/messenger/UserConfig.java"
-          if os.path.exists(uc):
-              with open(uc, "r", encoding="utf-8") as f:
-                  txt = f.read()
-              target = "public boolean isPremium() {"
-              if target in txt:
-                  txt = txt.replace(target, target + "\n        if (true) return true;", 1)
-                  with open(uc, "w", encoding="utf-8") as f:
-                      f.write(txt)
-                  print("Patched UserConfig.isPremium()")
+          uc = pathlib.Path("TMessagesProj/src/main/java/org/telegram/messenger/UserConfig.java")
+          utext = uc.read_text(encoding="utf-8")
+          if "public boolean isPremium()" in utext:
+              utext = re.sub(
+                  r"public boolean isPremium\(\)\s*\{[^}]*\}",
+                  "public boolean isPremium() { return true; }",
+                  utext,
+                  count=1
+              )
+              uc.write_text(utext, encoding="utf-8")
+              print("Patched UserConfig.isPremium()")
           EOF
 
-      - name: Setup Gradle & local.properties
+      - name: Deep Rebrand All Text (Telegram -> Linvogram)
         run: |
-          echo "sdk.dir=$ANDROID_HOME" > local.properties
-          chmod +x gradlew
+          python3 - << 'EOF'
+          import re, pathlib
+
+          url_or_keep = re.compile(
+              r'(https?://\S+|www\.\S+|tg://\S+|t\.me\S*|telegram\.org\S*|telegram\.me\S*|telegra\.ph\S*|@[A-Za-z0-9_]*telegram[A-Za-z0-9_]*)',
+              re.IGNORECASE
+          )
+
+          def replace_text_safely(s):
+              parts = url_or_keep.split(s)
+              for i in range(0, len(parts), 2):
+                  p = parts[i]
+                  p = p.replace("Telegram Beta", "Linvogram")
+                  p = p.replace("Telegram Web", "Linvogram Web")
+                  p = p.replace("Telegram Desktop", "Linvogram Desktop")
+                  p = p.replace("Telegram X", "Linvogram X")
+                  p = p.replace("Telegram", "Linvogram")
+                  p = p.replace("TELEGRAM", "LINVOGRAM")
+                  parts[i] = p
+              return "".join(parts)
+
+          string_tag_re = re.compile(r'(<string\b[^>]*>)(.*?)(</string>)', re.DOTALL)
+
+          count = 0
+          for xml in pathlib.Path(".").rglob("strings.xml"):
+              if "/build/" in str(xml) or "/.git/" in str(xml):
+                  continue
+              raw = xml.read_text(encoding="utf-8")
+              new = string_tag_re.sub(
+                  lambda m: m.group(1) + replace_text_safely(m.group(2)) + m.group(3),
+                  raw
+              )
+              if new != raw:
+                  xml.write_text(new, encoding="utf-8")
+                  count += 1
+          print(f"Rebranded {count} strings.xml files")
+          EOF
+
+      - name: Apply Linvogram Logo
+        run: |
+          python3 -m pip install -q pillow
+          python3 - << 'EOF'
+          import pathlib
+          from PIL import Image, ImageDraw
+
+          logo_path = pathlib.Path("linvogram_logo.jpg")
+          if not logo_path.exists():
+              raise FileNotFoundError("linvogram_logo.jpg not found in repo root")
+
+          src = Image.open(logo_path).convert("RGBA")
+          w, h = src.size
+          side = min(w, h)
+          left = (w - side) // 2
+          top = (h - side) // 2
+          src = src.crop((left, top, left + side, top + side))
+
+          replaced = 0
+          target_names = {
+              "ic_launcher.png",
+              "ic_launcher_round.png",
+              "ic_launcher_dr.png",
+              "ic_launcher_foreground.png",
+              "ic_launcher_background.png",
+              "icon_6_launcher.png",
+              "ic_launcher_aqua.png",
+              "ic_launcher_classic.png",
+          }
+
+          for root in ["TMessagesProj/src/main/res", "TMessagesProj_App/src/main/res"]:
+              root_p = pathlib.Path(root)
+              if not root_p.exists():
+                  continue
+              for p in root_p.rglob("*.png"):
+                  if p.name in target_names:
+                      with Image.open(p) as orig:
+                          size = orig.size
+                      if p.name == "ic_launcher_background.png":
+                          out = Image.new("RGBA", size, (0, 0, 0, 255))
+                      else:
+                          out = src.resize(size, Image.Resampling.LANCZOS)
+                          if "round" in p.name:
+                              mask = Image.new("L", size, 0)
+                              draw = ImageDraw.Draw(mask)
+                              draw.ellipse((0, 0, size[0] - 1, size[1] - 1), fill=255)
+                              rounded = Image.new("RGBA", size, (0, 0, 0, 0))
+                              rounded.paste(out, (0, 0), mask)
+                              out = rounded
+                      out.save(p, "PNG")
+                      replaced += 1
+          print(f"Replaced {replaced} launcher icon files")
+          EOF
 
       - name: Build Debug APK
-        run: ./gradlew :TMessagesProj_App:assembleAfatDebug --no-daemon --stacktrace
+        run: |
+          chmod +x gradlew
+          ./gradlew :TMessagesProj_App:assembleAfatDebug --no-daemon --stacktrace
 
       - name: Upload Linvogram TG APK
         uses: actions/upload-artifact@v4
         with:
           name: Linvogram-TG-APK
           path: TMessagesProj_App/build/outputs/apk/**/*.apk
+          if-no-files-found: error
