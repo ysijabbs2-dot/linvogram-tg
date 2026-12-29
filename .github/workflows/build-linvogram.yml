@@ -1,0 +1,80 @@
+name: Build Linvogram TG APK
+
+on:
+  workflow_dispatch:
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    timeout-minutes: 90
+    steps:
+      - name: Free Disk Space
+        run: |
+          sudo rm -rf /usr/share/dotnet /usr/local/lib/android/sdk/ndk/* /opt/ghc /opt/hostedtoolcache/CodeQL
+          df -h
+
+      - name: Checkout linvogram-tg
+        uses: actions/checkout@v4
+        with:
+          submodules: recursive
+
+      - name: Setup Java 17
+        uses: actions/setup-java@v4
+        with:
+          distribution: 'temurin'
+          java-version: '17'
+
+      - name: Inject API keys & Linvogram branding
+        env:
+          TG_API_ID: ${{ secrets.TG_API_ID }}
+          TG_API_HASH: ${{ secrets.TG_API_HASH }}
+        run: |
+          python3 - << 'EOF'
+          import os, re, glob
+
+          # 1. Inject BuildVars.java API ID & Hash
+          bv = "TMessagesProj/src/main/java/org/telegram/messenger/BuildVars.java"
+          if os.path.exists(bv):
+              with open(bv, "r", encoding="utf-8") as f:
+                  s = f.read()
+              s = re.sub(r"public static int APP_ID\s*=\s*\d+;", f"public static int APP_ID = {os.environ['TG_API_ID']};", s)
+              s = re.sub(r'public static String APP_HASH\s*=\s*"[^"]*";', f'public static String APP_HASH = "{os.environ["TG_API_HASH"]}";', s)
+              with open(bv, "w", encoding="utf-8") as f:
+                  f.write(s)
+              print("Patched BuildVars.java")
+
+          # 2. Rename App Title -> Linvogram
+          for p in glob.glob("TMessagesProj/src/main/res/values*/strings.xml"):
+              with open(p, "r", encoding="utf-8") as f:
+                  txt = f.read()
+              new_txt = txt.replace(">Telegram<", ">Linvogram<").replace(">Telegram Beta<", ">Linvogram<")
+              if new_txt != txt:
+                  with open(p, "w", encoding="utf-8") as f:
+                      f.write(new_txt)
+
+          # 3. Enable client-side Premium override in UserConfig.java
+          uc = "TMessagesProj/src/main/java/org/telegram/messenger/UserConfig.java"
+          if os.path.exists(uc):
+              with open(uc, "r", encoding="utf-8") as f:
+                  txt = f.read()
+              target = "public boolean isPremium() {"
+              if target in txt:
+                  txt = txt.replace(target, target + "\n        if (true) return true;", 1)
+                  with open(uc, "w", encoding="utf-8") as f:
+                      f.write(txt)
+                  print("Patched UserConfig.isPremium()")
+          EOF
+
+      - name: Setup Gradle & local.properties
+        run: |
+          echo "sdk.dir=$ANDROID_HOME" > local.properties
+          chmod +x gradlew
+
+      - name: Build Debug APK
+        run: ./gradlew :TMessagesProj_App:assembleAfatDebug --no-daemon --stacktrace
+
+      - name: Upload Linvogram TG APK
+        uses: actions/upload-artifact@v4
+        with:
+          name: Linvogram-TG-APK
+          path: TMessagesProj_App/build/outputs/apk/**/*.apk
