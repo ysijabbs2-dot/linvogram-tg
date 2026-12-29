@@ -38,7 +38,152 @@ jobs:
           restore-keys: |
             ${{ runner.os }}-gradle-
 
-      - name: Patch API Credentials and Premium Override
+      - name: Add LinvogramRemote Backend Sync
+        run: |
+          cat << 'EOF' > TMessagesProj/src/main/java/org/telegram/messenger/LinvogramRemote.java
+          package org.telegram.messenger;
+
+          import android.content.Context;
+          import android.content.SharedPreferences;
+          import org.json.JSONArray;
+          import org.json.JSONObject;
+          import org.telegram.tgnet.TLRPC;
+          import java.io.BufferedReader;
+          import java.io.InputStreamReader;
+          import java.net.HttpURLConnection;
+          import java.net.URL;
+          import java.util.Collections;
+          import java.util.HashSet;
+          import java.util.Set;
+
+          public class LinvogramRemote {
+              public static final String BACKEND_URL = "https://linvogram-backend.onrender.com";
+              private static final String PREF_NAME = "linvogram_remote";
+              private static final String KEY_PREMIUM = "premium_set";
+              private static final String KEY_VERIFIED = "verified_set";
+              private static final long SYNC_INTERVAL_MS = 5 * 60 * 1000L;
+
+              private static volatile boolean syncing = false;
+              private static volatile long lastSync = 0L;
+              private static volatile Set<String> premiumSet = new HashSet<>();
+              private static volatile Set<String> verifiedSet = new HashSet<>();
+              private static volatile boolean loadedFromPrefs = false;
+
+              private static Context getCtx() {
+                  return ApplicationLoader.applicationContext;
+              }
+
+              private static void ensureLoaded() {
+                  if (loadedFromPrefs) return;
+                  Context ctx = getCtx();
+                  if (ctx == null) return;
+                  SharedPreferences sp = ctx.getSharedPreferences(PREF_NAME, Context.MODE_PRIVATE);
+                  Set<String> p = sp.getStringSet(KEY_PREMIUM, Collections.emptySet());
+                  Set<String> v = sp.getStringSet(KEY_VERIFIED, Collections.emptySet());
+                  premiumSet = new HashSet<>(p);
+                  verifiedSet = new HashSet<>(v);
+                  loadedFromPrefs = true;
+              }
+
+              public static void syncIfNeeded() {
+                  long now = System.currentTimeMillis();
+                  if (syncing || (now - lastSync) < SYNC_INTERVAL_MS) return;
+                  syncing = true;
+                  lastSync = now;
+                  new Thread(() -> {
+                      HttpURLConnection conn = null;
+                      try {
+                          URL url = new URL(BACKEND_URL + "/api/config");
+                          conn = (HttpURLConnection) url.openConnection();
+                          conn.setRequestMethod("GET");
+                          conn.setConnectTimeout(10000);
+                          conn.setReadTimeout(10000);
+                          if (conn.getResponseCode() == 200) {
+                              BufferedReader br = new BufferedReader(new InputStreamReader(conn.getInputStream()));
+                              StringBuilder sb = new StringBuilder();
+                              String line;
+                              while ((line = br.readLine()) != null) sb.append(line);
+                              br.close();
+
+                              JSONObject json = new JSONObject(sb.toString());
+                              Set<String> newPremium = new HashSet<>();
+                              JSONArray pArr = json.optJSONArray("premium_users");
+                              if (pArr != null) {
+                                  for (int i = 0; i < pArr.length(); i++) {
+                                      newPremium.add(pArr.optString(i, "").trim().toLowerCase());
+                                  }
+                              }
+                              Set<String> newVerified = new HashSet<>();
+                              JSONArray vArr = json.optJSONArray("verified_users");
+                              if (vArr != null) {
+                                  for (int i = 0; i < vArr.length(); i++) {
+                                      newVerified.add(vArr.optString(i, "").trim().toLowerCase());
+                                  }
+                              }
+
+                              premiumSet = newPremium;
+                              verifiedSet = newVerified;
+                              loadedFromPrefs = true;
+
+                              Context ctx = getCtx();
+                              if (ctx != null) {
+                                  ctx.getSharedPreferences(PREF_NAME, Context.MODE_PRIVATE)
+                                      .edit()
+                                      .putStringSet(KEY_PREMIUM, new HashSet<>(newPremium))
+                                      .putStringSet(KEY_VERIFIED, new HashSet<>(newVerified))
+                                      .apply();
+                              }
+                          }
+                      } catch (Throwable ignored) {
+                      } finally {
+                          if (conn != null) conn.disconnect();
+                          syncing = false;
+                      }
+                  }).start();
+              }
+
+              private static String norm(String s) {
+                  if (s == null) return "";
+                  String t = s.trim().toLowerCase();
+                  if (t.startsWith("@")) t = t.substring(1);
+                  return t;
+              }
+
+              public static boolean isCurrentUserPremium(UserConfig uc) {
+                  try {
+                      ensureLoaded();
+                      syncIfNeeded();
+                      if (uc == null) return false;
+                      TLRPC.User u = uc.getCurrentUser();
+                      if (u != null) {
+                          if (u.premium) return true;
+                          if (premiumSet.contains(String.valueOf(u.id))) return true;
+                          String uname = norm(u.username);
+                          if (!uname.isEmpty() && premiumSet.contains(uname)) return true;
+                      }
+                      long cid = uc.getClientUserId();
+                      if (cid != 0 && premiumSet.contains(String.valueOf(cid))) return true;
+                  } catch (Throwable ignored) {
+                  }
+                  return false;
+              }
+
+              public static boolean isVerified(long id, String username) {
+                  try {
+                      ensureLoaded();
+                      syncIfNeeded();
+                      if (id != 0 && verifiedSet.contains(String.valueOf(Math.abs(id)))) return true;
+                      String uname = norm(username);
+                      if (!uname.isEmpty() && verifiedSet.contains(uname)) return true;
+                  } catch (Throwable ignored) {
+                  }
+                  return false;
+              }
+          }
+          EOF
+          echo "Added LinvogramRemote.java"
+
+      - name: Patch API Credentials and Remote Hooks
         env:
           TG_API_ID: ${{ secrets.TG_API_ID }}
           TG_API_HASH: ${{ secrets.TG_API_HASH }}
@@ -61,12 +206,14 @@ jobs:
           if "public boolean isPremium()" in utext:
               utext = re.sub(
                   r"public boolean isPremium\(\)\s*\{[^}]*\}",
-                  "public boolean isPremium() { return true; }",
+                  "public boolean isPremium() { return LinvogramRemote.isCurrentUserPremium(this); }",
                   utext,
                   count=1
               )
               uc.write_text(utext, encoding="utf-8")
-              print("Patched UserConfig.isPremium()")
+              print("Patched UserConfig.isPremium() -> LinvogramRemote")
+          else:
+              print("WARNING: UserConfig.isPremium() not matched")
           EOF
 
       - name: Deep Rebrand All Text (Telegram -> Linvogram)
