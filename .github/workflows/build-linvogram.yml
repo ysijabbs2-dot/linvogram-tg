@@ -203,17 +203,28 @@ jobs:
 
           uc = pathlib.Path("TMessagesProj/src/main/java/org/telegram/messenger/UserConfig.java")
           utext = uc.read_text(encoding="utf-8")
-          if "public boolean isPremium()" in utext:
-              utext = re.sub(
-                  r"public boolean isPremium\(\)\s*\{[^}]*\}",
-                  "public boolean isPremium() { return LinvogramRemote.isCurrentUserPremium(this); }",
-                  utext,
-                  count=1
-              )
-              uc.write_text(utext, encoding="utf-8")
-              print("Patched UserConfig.isPremium() -> LinvogramRemote")
-          else:
-              print("WARNING: UserConfig.isPremium() not matched")
+          sig = "public boolean isPremium()"
+          idx = utext.find(sig)
+          if idx == -1:
+              raise RuntimeError("public boolean isPremium() not found in UserConfig.java")
+          brace_start = utext.find("{", idx + len(sig))
+          depth = 0
+          end_idx = -1
+          for i in range(brace_start, len(utext)):
+              if utext[i] == "{":
+                  depth += 1
+              elif utext[i] == "}":
+                  depth -= 1
+                  if depth == 0:
+                      end_idx = i
+                      break
+          if end_idx == -1:
+              raise RuntimeError("Closing brace not found for isPremium()")
+          old_block = utext[idx:end_idx + 1]
+          print("Replaced isPremium block:\n", old_block)
+          utext = utext[:idx] + "public boolean isPremium() { return LinvogramRemote.isCurrentUserPremium(this); }" + utext[end_idx + 1:]
+          uc.write_text(utext, encoding="utf-8")
+          print("Patched UserConfig.isPremium() safely with brace matching")
           EOF
 
       - name: Deep Rebrand All Text (Telegram -> Linvogram)
