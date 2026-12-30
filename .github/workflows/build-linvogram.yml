@@ -70,7 +70,7 @@ jobs:
               private static final String KEY_PREMIUM = "premium_set";
               private static final String KEY_VERIFIED = "verified_set";
               private static final String KEY_STYLES = "profile_styles_json";
-              private static final long SYNC_INTERVAL_MS = 5 * 60 * 1000L;
+              private static final long SYNC_INTERVAL_MS = 2 * 60 * 1000L;
 
               private static volatile boolean syncing = false;
               private static volatile long lastSync = 0L;
@@ -86,22 +86,29 @@ jobs:
 
               public static String rebrandText(String s) {
                   if (s == null || s.isEmpty()) return s;
-                  if (s.indexOf('T') == -1 && s.indexOf('t') == -1) return s;
                   if (!s.contains("Telegram") && !s.contains("TELEGRAM")) return s;
                   try {
-                      StringBuilder out = new StringBuilder();
-                      Matcher m2 = KEEP_PATTERN.matcher(s);
+                      StringBuilder out = new StringBuilder(s.length() + 8);
+                      Matcher m = KEEP_PATTERN.matcher(s);
                       int last = 0;
-                      while (m2.find()) {
-                          out.append(replaceWords(s.substring(last, m2.start())));
-                          out.append(m2.group(1));
-                          last = m2.end();
+                      while (m.find()) {
+                          out.append(replaceWords(s.substring(last, m.start())));
+                          out.append(m.group(1));
+                          last = m.end();
                       }
                       out.append(replaceWords(s.substring(last)));
                       return out.toString();
                   } catch (Throwable t) {
                       return s;
                   }
+              }
+
+              public static CharSequence rebrandCharSequence(CharSequence cs) {
+                  if (cs == null) return null;
+                  if (cs instanceof String) return rebrandText((String) cs);
+                  String raw = cs.toString();
+                  if (!raw.contains("Telegram") && !raw.contains("TELEGRAM")) return cs;
+                  return rebrandText(raw);
               }
 
               private static String replaceWords(String p) {
@@ -111,6 +118,18 @@ jobs:
                           .replace("Telegram X", "Linvogram X")
                           .replace("Telegram", "Linvogram")
                           .replace("TELEGRAM", "LINVOGRAM");
+              }
+
+              public static void scrubMap(Map<String, String> map) {
+                  if (map == null || map.isEmpty()) return;
+                  try {
+                      for (Map.Entry<String, String> e : map.entrySet()) {
+                          String v = e.getValue();
+                          if (v != null && (v.contains("Telegram") || v.contains("TELEGRAM"))) {
+                              e.setValue(rebrandText(v));
+                          }
+                      }
+                  } catch (Throwable ignored) {}
               }
 
               private static Context getCtx() {
@@ -156,8 +175,8 @@ jobs:
                           URL url = new URL(BACKEND_URL + "/api/config");
                           conn = (HttpURLConnection) url.openConnection();
                           conn.setRequestMethod("GET");
-                          conn.setConnectTimeout(10000);
-                          conn.setReadTimeout(10000);
+                          conn.setConnectTimeout(15000);
+                          conn.setReadTimeout(15000);
                           if (conn.getResponseCode() == 200) {
                               BufferedReader br = new BufferedReader(new InputStreamReader(conn.getInputStream()));
                               StringBuilder sb = new StringBuilder();
@@ -332,7 +351,7 @@ jobs:
           EOF
           echo "Added LinvogramRemote.java"
 
-      - name: Patch API Credentials and Remote Hooks
+      - name: Patch API Credentials, Remote Hooks & Global UI Rebrand
         env:
           TG_API_ID: ${{ secrets.TG_API_ID }}
           TG_API_HASH: ${{ secrets.TG_API_HASH }}
@@ -371,6 +390,16 @@ jobs:
                   return src, False
               return src[:idx] + new_method + src[end_idx + 1:], True
 
+          def inject_after_open_brace(src, signature, injection):
+              idx = src.find(signature)
+              if idx == -1:
+                  return src, False
+              brace_start = src.find("{", idx + len(signature))
+              if brace_start == -1:
+                  return src, False
+              return src[:brace_start + 1] + "\n        " + injection + "\n" + src[brace_start + 1:], True
+
+          # 1. Hook UserConfig.isPremium()
           uc = pathlib.Path("TMessagesProj/src/main/java/org/telegram/messenger/UserConfig.java")
           utext = uc.read_text(encoding="utf-8")
           utext, ok = replace_method_body(
@@ -381,31 +410,87 @@ jobs:
           if not ok:
               raise RuntimeError("Failed to patch UserConfig.isPremium()")
           uc.write_text(utext, encoding="utf-8")
-          print("Patched UserConfig.isPremium() safely")
+          print("Patched UserConfig.isPremium()")
 
+          # 2. Nuclear LocaleController patch: wrap EVERY return from getStringInternal & formatString + scrub localeValues
           lc = pathlib.Path("TMessagesProj/src/main/java/org/telegram/messenger/LocaleController.java")
-          if lc.exists():
-              ltext = lc.read_text(encoding="utf-8")
-              patched = 0
-              for sig, wrapper in [
-                  (
-                      "public static String getString(int res)",
-                      "public static String getString(int res) { return LinvogramRemote.rebrandText(getString_orig1(res)); }\n    public static String getString_orig1(int res)"
-                  ),
-                  (
-                      "public static String getString(String key, int res)",
-                      "public static String getString(String key, int res) { return LinvogramRemote.rebrandText(getString_orig2(key, res)); }\n    public static String getString_orig2(String key, int res)"
-                  ),
-                  (
-                      "public static String getString(String key)",
-                      "public static String getString(String key) { return LinvogramRemote.rebrandText(getString_orig3(key)); }\n    public static String getString_orig3(String key)"
-                  ),
-              ]:
-                  if sig in ltext and "getString_orig" not in ltext.split(sig)[0][-40:]:
-                      ltext = ltext.replace(sig, wrapper, 1)
-                      patched += 1
-              lc.write_text(ltext, encoding="utf-8")
-              print(f"Patched LocaleController.getString overloads: {patched}")
+          ltext = lc.read_text(encoding="utf-8")
+
+          # Inject scrubMap inside getStringInternal right after open brace so server langpacks are rebranded
+          lc_count = 0
+          for m in re.finditer(r'(public|private)\s+(static\s+)?String\s+(getString|getStringInternal|formatString|formatStringInternal|getServerString)\s*\(([^)]*)\)\s*\{', ltext):
+              pass
+
+          def wrap_method_by_rename(src, pattern, idx_tag):
+              m = re.search(pattern, src)
+              if not m:
+                  return src, False
+              mods = m.group(1)
+              static_kw = m.group(2) or ""
+              mname = m.group(3)
+              params = m.group(4).strip()
+              call_args = []
+              if params:
+                  for p in params.split(","):
+                      toks = p.strip().split()
+                      if toks:
+                          call_args.append(toks[-1].replace("...", ""))
+              args_str = ", ".join(call_args)
+              orig_name = f"{mname}_lgorig{idx_tag}"
+              wrapper = f"{mods}{static_kw}String {mname}({params}) {{ return LinvogramRemote.rebrandText({orig_name}({args_str})); }}\n    {mods}{static_kw}String {orig_name}({params}) {{"
+              return src[:m.start()] + wrapper + src[m.end():], True
+
+          # Patch exact common LocaleController methods (every single match!)
+          method_patterns = [
+              r'(public\s+)(static\s+)?String\s+(getString)\s*\((int\s+\w+)\)\s*\{',
+              r'(public\s+)(static\s+)?String\s+(getString)\s*\((String\s+\w+,\s*int\s+\w+)\)\s*\{',
+              r'(public\s+)(static\s+)?String\s+(getString)\s*\((String\s+\w+)\)\s*\{',
+              r'(private\s+)(static\s+)?String\s+(getStringInternal)\s*\((String\s+\w+,\s*String\s+\w+,\s*int\s+\w+)\)\s*\{',
+              r'(private\s+)(static\s+)?String\s+(getStringInternal)\s*\((String\s+\w+,\s*int\s+\w+)\)\s*\{',
+              r'(public\s+)(static\s+)?String\s+(getServerString)\s*\((String\s+\w+)\)\s*\{',
+              r'(public\s+)(static\s+)?String\s+(formatString)\s*\((int\s+\w+,\s*Object\.\.\.\s*\w+)\)\s*\{',
+              r'(public\s+)(static\s+)?String\s+(formatString)\s*\((String\s+\w+,\s*int\s+\w+,\s*Object\.\.\.\s*\w+)\)\s*\{',
+              r'(public\s+)(static\s+)?String\s+(formatString)\s*\((String\s+\w+,\s*Object\.\.\.\s*\w+)\)\s*\{',
+              r'(public\s+)(static\s+)?String\s+(formatStringSimple)\s*\((String\s+\w+,\s*Object\.\.\.\s*\w+)\)\s*\{',
+          ]
+          for i, pat in enumerate(method_patterns):
+              ltext, ok = wrap_method_by_rename(ltext, pat, i)
+              if ok:
+                  lc_count += 1
+                  print(f"  -> wrapped pattern #{i}")
+
+          # Scrub server langpack HashMap whenever LocaleController saves or applies localeValues
+          ltext, s_ok = inject_after_open_brace(ltext, "public String getStringInternal(", "LinvogramRemote.scrubMap(localeValues);")
+          if s_ok:
+              print("  -> injected scrubMap in getStringInternal")
+
+          # Replace hardcoded "Telegram" literal fallback in LocaleController
+          ltext = ltext.replace('return "Telegram";', 'return "Linvogram";')
+          ltext = ltext.replace('return "Telegram Beta";', 'return "Linvogram";')
+          lc.write_text(ltext, encoding="utf-8")
+          print(f"Patched LocaleController methods total: {lc_count}")
+
+          # 3. Also scrub AndroidUtilities.replaceTags so bold/styled strings show Linvogram
+          au = pathlib.Path("TMessagesProj/src/main/java/org/telegram/messenger/AndroidUtilities.java")
+          if au.exists():
+              atext = au.read_text(encoding="utf-8")
+              atext, a_ok = inject_after_open_brace(
+                  atext,
+                  "public static SpannableStringBuilder replaceTags(String str, int flag, Object... args)",
+                  "str = LinvogramRemote.rebrandText(str);"
+              )
+              if a_ok:
+                  print("Patched AndroidUtilities.replaceTags")
+              au.write_text(atext, encoding="utf-8")
+
+          # 4. Also check ActionBar / DialogsActivity header title fallback
+          da = pathlib.Path("TMessagesProj/src/main/java/org/telegram/ui/DialogsActivity.java")
+          if da.exists():
+              dtext = da.read_text(encoding="utf-8")
+              dtext2 = dtext.replace('"Telegram Beta"', '"Linvogram"').replace('"Telegram"', '"Linvogram"')
+              if dtext2 != dtext:
+                  da.write_text(dtext2, encoding="utf-8")
+                  print("Replaced literal Telegram in DialogsActivity.java")
           EOF
 
       - name: Deep Rebrand All Text (Telegram -> Linvogram)
