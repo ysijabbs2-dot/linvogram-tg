@@ -611,11 +611,11 @@ jobs:
               # Force every intro page title/message through LinvogramRemote.rebrandText
               itext = itext.replace(
                   "headerTextView.setText(titles[position]);",
-                  "headerTextView.setText(org.telegram.messenger.LinvogramRemote.rebrandText(titles[position]));"
+                  "headerTextView.setText(org.telegram.messenger.LinvogramRemote.rebrandCharSequence(titles[position]));"
               )
               itext = itext.replace(
                   "messageTextView.setText(AndroidUtilities.replaceTags(messages[position]));",
-                  "messageTextView.setText(AndroidUtilities.replaceTags(org.telegram.messenger.LinvogramRemote.rebrandText(messages[position])));"
+                  "messageTextView.setText(AndroidUtilities.replaceTags(String.valueOf(org.telegram.messenger.LinvogramRemote.rebrandCharSequence(messages[position]))));"
               )
               # Also replace any literal "Telegram" in IntroActivity
               itext = itext.replace('"Telegram"', '"Linvogram"')
