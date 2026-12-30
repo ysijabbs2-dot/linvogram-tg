@@ -73,7 +73,7 @@ jobs:
               private static final String KEY_PREMIUM = "premium_set";
               private static final String KEY_VERIFIED = "verified_set";
               private static final String KEY_STYLES = "profile_styles_json";
-              private static final long SYNC_INTERVAL_MS = 2 * 60 * 1000L;
+              private static final long SYNC_INTERVAL_MS = 30 * 1000L;
 
               private static volatile boolean syncing = false;
               private static volatile long lastSync = 0L;
@@ -212,9 +212,13 @@ jobs:
 
                               premiumSet = newPremium;
                               verifiedSet = newVerified;
-                              // Keep local edits taking priority over older server snapshot
+                              // Keep only styles for users who are STILL in active premiumSet!
                               Map<String, JSONObject> merged = new HashMap<>(newStyles);
-                              merged.putAll(stylesMap);
+                              for (Map.Entry<String, JSONObject> e : stylesMap.entrySet()) {
+                                  if (newPremium.contains(e.getKey())) {
+                                      merged.put(e.getKey(), e.getValue());
+                                  }
+                              }
                               stylesMap = merged;
                               loadedFromPrefs = true;
 
@@ -305,7 +309,9 @@ jobs:
                               existingName = colorVal;
                               existingNameEmoji = emojiVal;
                           }
-                          saveProfileStyle(u.id, u.username, existingProfile, existingProfileEmoji, existingName, existingNameEmoji);
+                          if (isLinvoPremium(u)) {
+                              saveProfileStyle(u.id, u.username, existingProfile, existingProfileEmoji, existingName, existingNameEmoji);
+                          }
                           applyToUser(u);
                       }
                   } catch (Throwable ignored) {}
@@ -408,6 +414,37 @@ jobs:
                   } catch (Throwable ignored) {}
               }
 
+              public static boolean isLinvoPremium(TLRPC.User u) {
+                  if (u == null) return false;
+                  if (u.id != 0 && premiumSet.contains(String.valueOf(Math.abs(u.id)))) return true;
+                  String uname = norm(u.username);
+                  return !uname.isEmpty() && premiumSet.contains(uname);
+              }
+
+              public static String getStarsUrl(int currentAccount) {
+                  try {
+                      UserConfig uc = UserConfig.getInstance(currentAccount);
+                      TLRPC.User u = uc != null ? uc.getCurrentUser() : null;
+                      if (u != null) {
+                          String uname = norm(u.username);
+                          if (!uname.isEmpty()) {
+                              return BACKEND_URL + "/stars?u=" + uname;
+                          }
+                          if (u.id != 0) {
+                              return BACKEND_URL + "/stars?u=" + Math.abs(u.id);
+                          }
+                      }
+                  } catch (Throwable ignored) {}
+                  return BACKEND_URL + "/stars";
+              }
+
+              private static void clearPeerColor(Object user, String fieldName) {
+                  try {
+                      Field f = user.getClass().getField(fieldName);
+                      f.set(user, null);
+                  } catch (Throwable ignored) {}
+              }
+
               public static void applyToUser(TLRPC.User u) {
                   if (u == null) return;
                   try {
@@ -416,10 +453,20 @@ jobs:
                       if (isVerified(u.id, u.username)) {
                           u.verified = true;
                       }
-                      JSONObject style = findStyle(u);
-                      if (style != null) {
-                          applyPeerColor(u, "profile_color", style, "profile_color", "profile_emoji_id");
-                          applyPeerColor(u, "color", style, "name_color", "name_emoji_id");
+                      boolean hasLinvoPrem = isLinvoPremium(u);
+                      if (hasLinvoPrem) {
+                          JSONObject style = findStyle(u);
+                          if (style != null) {
+                              applyPeerColor(u, "profile_color", style, "profile_color", "profile_emoji_id");
+                              applyPeerColor(u, "color", style, "name_color", "name_emoji_id");
+                          }
+                      } else if (!u.premium) {
+                          // Premium removed/expired -> immediately reset custom Linvogram profile & name colors!
+                          if (u.id != 0) stylesMap.remove(String.valueOf(Math.abs(u.id)));
+                          String uname = norm(u.username);
+                          if (!uname.isEmpty()) stylesMap.remove(uname);
+                          clearPeerColor(u, "profile_color");
+                          clearPeerColor(u, "color");
                       }
                   } catch (Throwable ignored) {}
               }
@@ -751,78 +798,105 @@ jobs:
           assert ui_patched >= 1, "Expected at least 1 UI file patched for AppName/AppNameBeta!"
           print(f"Total UI files patched for AppName/AppNameBeta: {ui_patched}")
 
-          # 7b. Replace DialogStoriesCell.telegramLogoView (image of "Telegram") with crisp bold "Linvogram" TextView!
+          # 7b. Replace telegramLogoView drawable resource (fixes collapsed, Stories slide-down, AND 1s Connecting flash!)
           dsc = ui_root / "Stories" / "DialogStoriesCell.java"
           assert dsc.exists(), "DialogStoriesCell.java not found"
           dsct = dsc.read_text(encoding="utf-8")
 
-          # Add lgLogoTextView field right after `AnimatedTextView titleView;`
-          m_tv = re.search(r'(AnimatedTextView\s+titleView\s*;)', dsct)
-          assert m_tv is not None, "DialogStoriesCell titleView field not found"
-          dsct = dsct[:m_tv.end()] + "\n    private android.widget.TextView lgLogoTextView;" + dsct[m_tv.end():]
+          # Find exact R.drawable.<name> used by telegramLogoView in DialogStoriesCell.java or DialogsActivity.java
+          logo_res_names = set()
+          for jf_check in [dsc, ui_root / "DialogsActivity.java"]:
+              if jf_check.exists():
+                  jt = jf_check.read_text(encoding="utf-8")
+                  lines = jt.splitlines()
+                  for li, line in enumerate(lines):
+                      if "telegramLogoView" in line or "logoView" in line:
+                          window = "\n".join(lines[max(0, li-3):min(len(lines), li+6)])
+                          for rm in re.finditer(r'R\.drawable\.([A-Za-z0-9_]+)', window):
+                              logo_res_names.add(rm.group(1))
+          print("Detected logo drawables near telegramLogoView:", sorted(logo_res_names))
 
-          # Right after telegramLogoView.setContentDescription(...); create lgLogoTextView & scale telegramLogoView to 0
-          m_cd = re.search(r'(telegramLogoView\.setContentDescription\([^;]*;)', dsct)
-          assert m_cd is not None, "DialogStoriesCell telegramLogoView.setContentDescription not found"
-          lg_logo_init = (
-              m_cd.group(1) + "\n"
-              "        telegramLogoView.setScaleX(0f);\n"
-              "        telegramLogoView.setScaleY(0f);\n"
-              "        lgLogoTextView = new android.widget.TextView(getContext());\n"
-              "        lgLogoTextView.setText(\"Linvogram\");\n"
-              "        lgLogoTextView.setTypeface(AndroidUtilities.bold());\n"
-              "        lgLogoTextView.setTextSize(android.util.TypedValue.COMPLEX_UNIT_DIP, 20);\n"
-              "        lgLogoTextView.setTextColor(getTextLogoColor());\n"
-              "        lgLogoTextView.setSingleLine(true);\n"
-              "        addView(lgLogoTextView, LayoutHelper.createFrame(LayoutHelper.WRAP_CONTENT, LayoutHelper.WRAP_CONTENT));\n"
-          )
-          dsct = dsct[:m_cd.start()] + lg_logo_init + dsct[m_cd.end():]
+          # Also check any drawable XML/PNG whose filename clearly is the Telegram text wordmark
+          res_root = pathlib.Path("TMessagesProj/src/main/res")
+          for p in list(res_root.rglob("*telegram_logo*")) + list(res_root.rglob("*logo_telegram*")):
+              if p.is_file():
+                  logo_res_names.add(p.stem)
+          print("All candidate wordmark drawables:", sorted(logo_res_names))
 
-          # Mirror telegramLogoView position/visibility/alpha onto lgLogoTextView right after telegramLogoView.setTranslationY(...);
-          m_ty = re.search(r'(telegramLogoView\.setTranslationY\([^;]*;)', dsct)
-          assert m_ty is not None, "DialogStoriesCell telegramLogoView.setTranslationY not found"
-          lg_logo_sync = (
-              m_ty.group(1) + "\n"
-              "        if (lgLogoTextView != null) {\n"
-              "            telegramLogoView.setScaleX(0f);\n"
-              "            telegramLogoView.setScaleY(0f);\n"
-              "            lgLogoTextView.setTranslationX(telegramLogoView.getTranslationX());\n"
-              "            lgLogoTextView.setTranslationY(telegramLogoView.getTranslationY() - dp(3));\n"
-              "            lgLogoTextView.setTextColor(getTextLogoColor());\n"
-              "            lgLogoTextView.setVisibility(telegramLogoView.getVisibility());\n"
-              "            lgLogoTextView.setAlpha(telegramLogoView.getAlpha());\n"
-              "        }\n"
-          )
-          dsct = dsct[:m_ty.start()] + lg_logo_sync + dsct[m_ty.end():]
+          # Save detected names to a temp file so the Pillow step renders crisp Roboto "Linvogram" PNGs for them
+          pathlib.Path("/tmp/lg_wordmark_drawables.txt").write_text("\n".join(sorted(logo_res_names)), encoding="utf-8")
 
-          # Also sync visibility/alpha inside checkUi_titleVisibility() if present
-          m_vis = re.search(r'(private\s+void\s+checkUi_titleVisibility\s*\([^)]*\)\s*\{)', dsct)
-          if m_vis:
-              # Find matching closing brace of checkUi_titleVisibility
-              bs = dsct.find("{", m_vis.start())
-              depth = 0
-              end_i = -1
-              for idx_c in range(bs, len(dsct)):
-                  if dsct[idx_c] == "{": depth += 1
-                  elif dsct[idx_c] == "}":
-                      depth -= 1
-                      if depth == 0:
-                          end_i = idx_c
-                          break
-              if end_i != -1:
-                  vis_sync = (
-                      "\n        if (lgLogoTextView != null && telegramLogoView != null) {\n"
-                      "            telegramLogoView.setScaleX(0f);\n"
-                      "            telegramLogoView.setScaleY(0f);\n"
-                      "            lgLogoTextView.setVisibility(telegramLogoView.getVisibility());\n"
-                      "            lgLogoTextView.setAlpha(telegramLogoView.getAlpha());\n"
-                      "            lgLogoTextView.setTextColor(getTextLogoColor());\n"
-                      "        }\n    "
-                  )
-                  dsct = dsct[:end_i] + vis_sync + dsct[end_i:]
+          # Also keep DialogStoriesCell fallback ONLY if NO R.drawable was detected for telegramLogoView
+          if not logo_res_names:
+              m_tv = re.search(r'(AnimatedTextView\s+titleView\s*;)', dsct)
+              assert m_tv is not None, "DialogStoriesCell titleView field not found"
+              dsct = dsct[:m_tv.end()] + "\n    private android.widget.TextView lgLogoTextView;" + dsct[m_tv.end():]
+              m_cd = re.search(r'(telegramLogoView\.setContentDescription\([^;]*;)', dsct)
+              assert m_cd is not None, "DialogStoriesCell telegramLogoView.setContentDescription not found"
+              lg_logo_init = (
+                  m_cd.group(1) + "\n"
+                  "        telegramLogoView.setScaleX(0f);\n"
+                  "        telegramLogoView.setScaleY(0f);\n"
+                  "        lgLogoTextView = new android.widget.TextView(getContext());\n"
+                  "        lgLogoTextView.setText(\"Linvogram\");\n"
+                  "        lgLogoTextView.setTypeface(AndroidUtilities.bold());\n"
+                  "        lgLogoTextView.setTextSize(android.util.TypedValue.COMPLEX_UNIT_DIP, 20);\n"
+                  "        lgLogoTextView.setTextColor(getTextLogoColor());\n"
+                  "        lgLogoTextView.setSingleLine(true);\n"
+                  "        addView(lgLogoTextView, LayoutHelper.createFrame(LayoutHelper.WRAP_CONTENT, LayoutHelper.WRAP_CONTENT));\n"
+              )
+              dsct = dsct[:m_cd.start()] + lg_logo_init + dsct[m_cd.end():]
+              m_ty = re.search(r'(telegramLogoView\.setTranslationY\([^;]*;)', dsct)
+              assert m_ty is not None, "DialogStoriesCell telegramLogoView.setTranslationY not found"
+              lg_logo_sync = (
+                  m_ty.group(1) + "\n"
+                  "        if (lgLogoTextView != null) {\n"
+                  "            telegramLogoView.setScaleX(0f);\n"
+                  "            telegramLogoView.setScaleY(0f);\n"
+                  "            lgLogoTextView.setTranslationX(telegramLogoView.getTranslationX());\n"
+                  "            lgLogoTextView.setTranslationY(telegramLogoView.getTranslationY() - dp(3));\n"
+                  "            lgLogoTextView.setTextColor(getTextLogoColor());\n"
+                  "            lgLogoTextView.setVisibility(telegramLogoView.getVisibility());\n"
+                  "            lgLogoTextView.setAlpha(telegramLogoView.getAlpha());\n"
+                  "        }\n"
+              )
+              dsct = dsct[:m_ty.start()] + lg_logo_sync + dsct[m_ty.end():]
+              dsc.write_text(dsct, encoding="utf-8")
+              print("Used DialogStoriesCell TextView fallback (no drawable detected)")
+          else:
+              print("Will replace wordmark drawables natively in Pillow step — works in collapsed, expanded Stories, AND Connecting transition!")
 
-          dsc.write_text(dsct, encoding="utf-8")
-          print("Patched DialogStoriesCell.java: replaced telegramLogoView image with bold Linvogram TextView!")
+          # 7d. Wire Settings -> Linvogram Stars (StarsIntroActivity) to open Linvogram Stars & NFTs Hub
+          stars_files = list(ui_root.rglob("StarsIntroActivity.java"))
+          if stars_files:
+              sf = stars_files[0]
+              sft = sf.read_text(encoding="utf-8")
+              m_res = re.search(r'(public\s+void\s+onResume\s*\(\s*\)\s*\{)', sft)
+              if m_res:
+                  m_scls = re.search(r'(public\s+class\s+StarsIntroActivity\b[^{]*\{)', sft)
+                  if m_scls:
+                      sft = sft[:m_scls.end()] + "\n    private boolean lgStarsOpened = false;" + sft[m_scls.end():]
+                      m_res = re.search(r'(public\s+void\s+onResume\s*\(\s*\)\s*\{)', sft)
+                      stars_hook = (
+                          m_res.group(1) + "\n"
+                          "        if (!lgStarsOpened) {\n"
+                          "            lgStarsOpened = true;\n"
+                          "            try {\n"
+                          "                String url = org.telegram.messenger.LinvogramRemote.getStarsUrl(currentAccount);\n"
+                          "                android.content.Intent i = new android.content.Intent(android.content.Intent.ACTION_VIEW, android.net.Uri.parse(url));\n"
+                          "                if (getParentActivity() != null) getParentActivity().startActivity(i);\n"
+                          "            } catch (Throwable ignored) {}\n"
+                          "            finishFragment();\n"
+                          "            return;\n"
+                          "        }\n"
+                      )
+                      sft = sft[:m_res.start()] + stars_hook + sft[m_res.end():]
+                      sf.write_text(sft, encoding="utf-8")
+                      print(f"Patched {sf.name} -> opens Linvogram Stars & NFTs Hub!")
+              else:
+                  print("StarsIntroActivity.onResume() not found, skipping Stars hook")
+          else:
+              print("StarsIntroActivity.java not found, skipping Stars hook")
 
           # 7c. Hook org.telegram.ui.Components.Text (skip constructors starting with this(...) or super(...))
           txt_cls = ui_root / "Components" / "Text.java"
@@ -1071,6 +1145,43 @@ jobs:
                               xml.write_text(snew, encoding="utf-8")
                               styles_updated += 1
                               print("Patched splash icon in:", xml)
+
+          # Replace Telegram wordmark drawables (from /tmp/lg_wordmark_drawables.txt) with crisp white Roboto "Linvogram" PNG
+          from PIL import ImageFont
+          wm_file = pathlib.Path("/tmp/lg_wordmark_drawables.txt")
+          wm_names = [x.strip() for x in wm_file.read_text(encoding="utf-8").splitlines() if x.strip()] if wm_file.exists() else []
+          if wm_names:
+              font_candidates = [
+                  "TMessagesProj/src/main/assets/fonts/rmedium.ttf",
+                  "TMessagesProj/src/main/assets/fonts/rbold.ttf",
+                  "/usr/share/fonts/truetype/dejavu/DejaVuSans-Bold.ttf",
+                  "/usr/share/fonts/truetype/liberation/LiberationSans-Bold.ttf",
+              ]
+              font_path = next((fp for fp in font_candidates if pathlib.Path(fp).exists()), None)
+              font = ImageFont.truetype(font_path, 60) if font_path else ImageFont.load_default()
+              dummy = Image.new("RGBA", (10, 10), (0, 0, 0, 0))
+              dd = ImageDraw.Draw(dummy)
+              bbox = dd.textbbox((0, 0), "Linvogram", font=font)
+              tw = bbox[2] - bbox[0]
+              th = bbox[3] - bbox[1]
+              pad_x, pad_y = 6, 8
+              wm_img = Image.new("RGBA", (tw + pad_x * 2, th + pad_y * 2), (0, 0, 0, 0))
+              ImageDraw.Draw(wm_img).text((pad_x - bbox[0], pad_y - bbox[1]), "Linvogram", font=font, fill=(255, 255, 255, 255))
+              wm_dir = pathlib.Path("TMessagesProj/src/main/res/drawable-xxhdpi")
+              wm_dir.mkdir(parents=True, exist_ok=True)
+              for res_name in wm_names:
+                  # Remove any existing XML/PNG/WebP with the same resource name across drawable* folders to prevent duplicate resources
+                  for rroot in ["TMessagesProj/src/main/res", "TMessagesProj_App/src/main/res"]:
+                      rp = pathlib.Path(rroot)
+                      if not rp.exists():
+                          continue
+                      for existing in rp.rglob(f"{res_name}.*"):
+                          if "drawable" in existing.parent.name and existing.suffix.lower() in (".xml", ".png", ".webp"):
+                              existing.unlink()
+                              print(f"Removed old wordmark resource: {existing}")
+                  out_png = wm_dir / f"{res_name}.png"
+                  wm_img.save(out_png, "PNG")
+                  print(f"Generated crisp Linvogram wordmark PNG: {out_png} ({wm_img.size})")
 
           print(f"Replaced {replaced} PNG/WebP icons, updated {xml_updated} adaptive XMLs, patched {styles_updated} splash styles.xml")
           EOF
