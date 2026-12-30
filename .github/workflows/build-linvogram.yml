@@ -751,21 +751,78 @@ jobs:
           assert ui_patched >= 1, "Expected at least 1 UI file patched for AppName/AppNameBeta!"
           print(f"Total UI files patched for AppName/AppNameBeta: {ui_patched}")
 
-          # 7b. Hook DialogStoriesCell.java setTitle method definitions safely (no call-site paren risk)
-          for dsc in ui_root.rglob("DialogStoriesCell.java"):
-              dsct = dsc.read_text(encoding="utf-8")
-              dsc_hits = [0]
-              def dsc_def_repl(m):
-                  dsc_hits[0] += 1
-                  return m.group(1) + f"\n        {m.group(2)} = org.telegram.messenger.LinvogramRemote.rebrandCharSequence({m.group(2)});\n"
-              dsct2 = re.sub(
-                  rf'(public\s+(?:void|boolean)\s+setTitle\s*\({cs_param}[^)]*\)\s*\{{)',
-                  dsc_def_repl,
-                  dsct
-              )
-              if dsct2 != dsct:
-                  dsc.write_text(dsct2, encoding="utf-8")
-                  print(f"Patched DialogStoriesCell.java setTitle methods: {dsc_hits[0]}")
+          # 7b. Replace DialogStoriesCell.telegramLogoView (image of "Telegram") with crisp bold "Linvogram" TextView!
+          dsc = ui_root / "Stories" / "DialogStoriesCell.java"
+          assert dsc.exists(), "DialogStoriesCell.java not found"
+          dsct = dsc.read_text(encoding="utf-8")
+
+          # Add lgLogoTextView field right after `AnimatedTextView titleView;`
+          m_tv = re.search(r'(AnimatedTextView\s+titleView\s*;)', dsct)
+          assert m_tv is not None, "DialogStoriesCell titleView field not found"
+          dsct = dsct[:m_tv.end()] + "\n    private android.widget.TextView lgLogoTextView;" + dsct[m_tv.end():]
+
+          # Right after telegramLogoView.setContentDescription(...); create lgLogoTextView & scale telegramLogoView to 0
+          m_cd = re.search(r'(telegramLogoView\.setContentDescription\([^;]*;)', dsct)
+          assert m_cd is not None, "DialogStoriesCell telegramLogoView.setContentDescription not found"
+          lg_logo_init = (
+              m_cd.group(1) + "\n"
+              "        telegramLogoView.setScaleX(0f);\n"
+              "        telegramLogoView.setScaleY(0f);\n"
+              "        lgLogoTextView = new android.widget.TextView(getContext());\n"
+              "        lgLogoTextView.setText(\"Linvogram\");\n"
+              "        lgLogoTextView.setTypeface(AndroidUtilities.bold());\n"
+              "        lgLogoTextView.setTextSize(android.util.TypedValue.COMPLEX_UNIT_DIP, 20);\n"
+              "        lgLogoTextView.setTextColor(getTextLogoColor());\n"
+              "        lgLogoTextView.setSingleLine(true);\n"
+              "        addView(lgLogoTextView, LayoutHelper.createFrame(LayoutHelper.WRAP_CONTENT, LayoutHelper.WRAP_CONTENT));\n"
+          )
+          dsct = dsct[:m_cd.start()] + lg_logo_init + dsct[m_cd.end():]
+
+          # Mirror telegramLogoView position/visibility/alpha onto lgLogoTextView right after telegramLogoView.setTranslationY(...);
+          m_ty = re.search(r'(telegramLogoView\.setTranslationY\([^;]*;)', dsct)
+          assert m_ty is not None, "DialogStoriesCell telegramLogoView.setTranslationY not found"
+          lg_logo_sync = (
+              m_ty.group(1) + "\n"
+              "        if (lgLogoTextView != null) {\n"
+              "            telegramLogoView.setScaleX(0f);\n"
+              "            telegramLogoView.setScaleY(0f);\n"
+              "            lgLogoTextView.setTranslationX(telegramLogoView.getTranslationX());\n"
+              "            lgLogoTextView.setTranslationY(telegramLogoView.getTranslationY() - dp(3));\n"
+              "            lgLogoTextView.setTextColor(getTextLogoColor());\n"
+              "            lgLogoTextView.setVisibility(telegramLogoView.getVisibility());\n"
+              "            lgLogoTextView.setAlpha(telegramLogoView.getAlpha());\n"
+              "        }\n"
+          )
+          dsct = dsct[:m_ty.start()] + lg_logo_sync + dsct[m_ty.end():]
+
+          # Also sync visibility/alpha inside checkUi_titleVisibility() if present
+          m_vis = re.search(r'(private\s+void\s+checkUi_titleVisibility\s*\([^)]*\)\s*\{)', dsct)
+          if m_vis:
+              # Find matching closing brace of checkUi_titleVisibility
+              bs = dsct.find("{", m_vis.start())
+              depth = 0
+              end_i = -1
+              for idx_c in range(bs, len(dsct)):
+                  if dsct[idx_c] == "{": depth += 1
+                  elif dsct[idx_c] == "}":
+                      depth -= 1
+                      if depth == 0:
+                          end_i = idx_c
+                          break
+              if end_i != -1:
+                  vis_sync = (
+                      "\n        if (lgLogoTextView != null && telegramLogoView != null) {\n"
+                      "            telegramLogoView.setScaleX(0f);\n"
+                      "            telegramLogoView.setScaleY(0f);\n"
+                      "            lgLogoTextView.setVisibility(telegramLogoView.getVisibility());\n"
+                      "            lgLogoTextView.setAlpha(telegramLogoView.getAlpha());\n"
+                      "            lgLogoTextView.setTextColor(getTextLogoColor());\n"
+                      "        }\n    "
+                  )
+                  dsct = dsct[:end_i] + vis_sync + dsct[end_i:]
+
+          dsc.write_text(dsct, encoding="utf-8")
+          print("Patched DialogStoriesCell.java: replaced telegramLogoView image with bold Linvogram TextView!")
 
           # 7c. Hook org.telegram.ui.Components.Text (skip constructors starting with this(...) or super(...))
           txt_cls = ui_root / "Components" / "Text.java"
