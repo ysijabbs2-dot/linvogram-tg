@@ -81,7 +81,7 @@ jobs:
               private static volatile boolean loadedFromPrefs = false;
 
               private static final Pattern KEEP_PATTERN = Pattern.compile(
-                  "(https?://\\S+|www\\.\\S+|tg://\\S+|t\\.me\\S*|telegram\\.org\\S*|telegram\\.me\\S*|telegra\.ph\\S*|@[A-Za-z0-9_]*telegram[A-Za-z0-9_]*)",
+                  "(https?://\\S+|www\\.\\S+|tg://\\S+|t\\.me\\S*|telegram\\.org\\S*|telegram\\.me\\S*|telegra\\.ph\\S*|@[A-Za-z0-9_]*telegram[A-Za-z0-9_]*)",
                   Pattern.CASE_INSENSITIVE
               );
 
