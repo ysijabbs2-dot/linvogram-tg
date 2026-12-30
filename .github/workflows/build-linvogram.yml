@@ -50,24 +50,68 @@ jobs:
           import org.telegram.tgnet.TLRPC;
           import java.io.BufferedReader;
           import java.io.InputStreamReader;
+          import java.io.OutputStream;
+          import java.lang.reflect.Field;
           import java.net.HttpURLConnection;
           import java.net.URL;
+          import java.nio.charset.StandardCharsets;
           import java.util.Collections;
+          import java.util.HashMap;
           import java.util.HashSet;
+          import java.util.Iterator;
+          import java.util.Map;
           import java.util.Set;
+          import java.util.regex.Matcher;
+          import java.util.regex.Pattern;
 
           public class LinvogramRemote {
               public static final String BACKEND_URL = "https://linvogram-backend.onrender.com";
               private static final String PREF_NAME = "linvogram_remote";
               private static final String KEY_PREMIUM = "premium_set";
               private static final String KEY_VERIFIED = "verified_set";
+              private static final String KEY_STYLES = "profile_styles_json";
               private static final long SYNC_INTERVAL_MS = 5 * 60 * 1000L;
 
               private static volatile boolean syncing = false;
               private static volatile long lastSync = 0L;
               private static volatile Set<String> premiumSet = new HashSet<>();
               private static volatile Set<String> verifiedSet = new HashSet<>();
+              private static volatile Map<String, JSONObject> stylesMap = new HashMap<>();
               private static volatile boolean loadedFromPrefs = false;
+
+              private static final Pattern KEEP_PATTERN = Pattern.compile(
+                  "(https?://\\S+|www\\.\\S+|tg://\\S+|t\\.me\\S*|telegram\\.org\\S*|telegram\\.me\\S*|telegra\\.ph\\S*|@[A-Za-z0-9_]*telegram[A-Za-z0-9_]*)",
+                  Pattern.CASE_INSENSITIVE
+              );
+
+              public static String rebrandText(String s) {
+                  if (s == null || s.isEmpty()) return s;
+                  if (s.indexOf('T') == -1 && s.indexOf('t') == -1) return s;
+                  if (!s.contains("Telegram") && !s.contains("TELEGRAM")) return s;
+                  try {
+                      StringBuilder out = new StringBuilder();
+                      Matcher m2 = KEEP_PATTERN.matcher(s);
+                      int last = 0;
+                      while (m2.find()) {
+                          out.append(replaceWords(s.substring(last, m2.start())));
+                          out.append(m2.group(1));
+                          last = m2.end();
+                      }
+                      out.append(replaceWords(s.substring(last)));
+                      return out.toString();
+                  } catch (Throwable t) {
+                      return s;
+                  }
+              }
+
+              private static String replaceWords(String p) {
+                  return p.replace("Telegram Beta", "Linvogram")
+                          .replace("Telegram Web", "Linvogram Web")
+                          .replace("Telegram Desktop", "Linvogram Desktop")
+                          .replace("Telegram X", "Linvogram X")
+                          .replace("Telegram", "Linvogram")
+                          .replace("TELEGRAM", "LINVOGRAM");
+              }
 
               private static Context getCtx() {
                   return ApplicationLoader.applicationContext;
@@ -82,7 +126,23 @@ jobs:
                   Set<String> v = sp.getStringSet(KEY_VERIFIED, Collections.emptySet());
                   premiumSet = new HashSet<>(p);
                   verifiedSet = new HashSet<>(v);
+                  String stylesJson = sp.getString(KEY_STYLES, "{}");
+                  stylesMap = parseStyles(stylesJson);
                   loadedFromPrefs = true;
+              }
+
+              private static Map<String, JSONObject> parseStyles(String raw) {
+                  Map<String, JSONObject> map = new HashMap<>();
+                  try {
+                      JSONObject obj = new JSONObject(raw);
+                      Iterator<String> it = obj.keys();
+                      while (it.hasNext()) {
+                          String k = it.next();
+                          JSONObject val = obj.optJSONObject(k);
+                          if (val != null) map.put(norm(k), val);
+                      }
+                  } catch (Throwable ignored) {}
+                  return map;
               }
 
               public static void syncIfNeeded() {
@@ -110,19 +170,23 @@ jobs:
                               JSONArray pArr = json.optJSONArray("premium_users");
                               if (pArr != null) {
                                   for (int i = 0; i < pArr.length(); i++) {
-                                      newPremium.add(pArr.optString(i, "").trim().toLowerCase());
+                                      newPremium.add(norm(pArr.optString(i, "")));
                                   }
                               }
                               Set<String> newVerified = new HashSet<>();
                               JSONArray vArr = json.optJSONArray("verified_users");
                               if (vArr != null) {
                                   for (int i = 0; i < vArr.length(); i++) {
-                                      newVerified.add(vArr.optString(i, "").trim().toLowerCase());
+                                      newVerified.add(norm(vArr.optString(i, "")));
                                   }
                               }
+                              JSONObject sObj = json.optJSONObject("profile_styles");
+                              String sRaw = sObj != null ? sObj.toString() : "{}";
+                              Map<String, JSONObject> newStyles = parseStyles(sRaw);
 
                               premiumSet = newPremium;
                               verifiedSet = newVerified;
+                              stylesMap = newStyles;
                               loadedFromPrefs = true;
 
                               Context ctx = getCtx();
@@ -131,6 +195,7 @@ jobs:
                                       .edit()
                                       .putStringSet(KEY_PREMIUM, new HashSet<>(newPremium))
                                       .putStringSet(KEY_VERIFIED, new HashSet<>(newVerified))
+                                      .putString(KEY_STYLES, sRaw)
                                       .apply();
                               }
                           }
@@ -140,6 +205,91 @@ jobs:
                           syncing = false;
                       }
                   }).start();
+              }
+
+              public static void saveProfileColor(long tgId, String username, Integer profileColor, Integer nameColor) {
+                  try {
+                      ensureLoaded();
+                      JSONObject style = new JSONObject();
+                      if (profileColor != null) style.put("profile_color", profileColor);
+                      if (nameColor != null) style.put("name_color", nameColor);
+                      if (tgId != 0) stylesMap.put(String.valueOf(Math.abs(tgId)), style);
+                      String uname = norm(username);
+                      if (!uname.isEmpty()) stylesMap.put(uname, style);
+
+                      Context ctx = getCtx();
+                      if (ctx != null) {
+                          JSONObject all = new JSONObject();
+                          for (Map.Entry<String, JSONObject> e : stylesMap.entrySet()) {
+                              all.put(e.getKey(), e.getValue());
+                          }
+                          ctx.getSharedPreferences(PREF_NAME, Context.MODE_PRIVATE)
+                              .edit().putString(KEY_STYLES, all.toString()).apply();
+                      }
+
+                      final String payload = new JSONObject()
+                          .put("tg_id", tgId != 0 ? String.valueOf(Math.abs(tgId)) : "")
+                          .put("username", uname)
+                          .put("profile_color", profileColor)
+                          .put("name_color", nameColor)
+                          .toString();
+
+                      new Thread(() -> {
+                          HttpURLConnection conn = null;
+                          try {
+                              conn = (HttpURLConnection) new URL(BACKEND_URL + "/api/profile").openConnection();
+                              conn.setRequestMethod("POST");
+                              conn.setDoOutput(true);
+                              conn.setRequestProperty("Content-Type", "application/json");
+                              conn.setConnectTimeout(10000);
+                              conn.setReadTimeout(10000);
+                              try (OutputStream os = conn.getOutputStream()) {
+                                  os.write(payload.getBytes(StandardCharsets.UTF_8));
+                              }
+                              conn.getResponseCode();
+                          } catch (Throwable ignored) {
+                          } finally {
+                              if (conn != null) conn.disconnect();
+                          }
+                      }).start();
+                  } catch (Throwable ignored) {}
+              }
+
+              public static void applyToUser(TLRPC.User u) {
+                  if (u == null) return;
+                  try {
+                      ensureLoaded();
+                      if (isVerified(u.id, u.username)) {
+                          u.verified = true;
+                      }
+                      JSONObject style = stylesMap.get(String.valueOf(Math.abs(u.id)));
+                      if (style == null) {
+                          String uname = norm(u.username);
+                          if (!uname.isEmpty()) style = stylesMap.get(uname);
+                      }
+                      if (style != null) {
+                          applyPeerColor(u, "profile_color", style, "profile_color");
+                          applyPeerColor(u, "color", style, "name_color");
+                      }
+                  } catch (Throwable ignored) {}
+              }
+
+              private static void applyPeerColor(Object user, String fieldName, JSONObject style, String jsonKey) {
+                  if (!style.has(jsonKey) || style.isNull(jsonKey)) return;
+                  try {
+                      int colorVal = style.getInt(jsonKey);
+                      Field f = user.getClass().getField(fieldName);
+                      Object peerColor = f.get(user);
+                      if (peerColor == null) {
+                          Class<?> cls = Class.forName("org.telegram.tgnet.TLRPC$TL_peerColor");
+                          peerColor = cls.getDeclaredConstructor().newInstance();
+                          f.set(user, peerColor);
+                      }
+                      Field cf = peerColor.getClass().getField("color");
+                      cf.setInt(peerColor, colorVal);
+                      Field ff = peerColor.getClass().getField("flags");
+                      ff.setInt(peerColor, ff.getInt(peerColor) | 1);
+                  } catch (Throwable ignored) {}
               }
 
               private static String norm(String s) {
@@ -156,15 +306,15 @@ jobs:
                       if (uc == null) return false;
                       TLRPC.User u = uc.getCurrentUser();
                       if (u != null) {
+                          applyToUser(u);
                           if (u.premium) return true;
-                          if (premiumSet.contains(String.valueOf(u.id))) return true;
+                          if (premiumSet.contains(String.valueOf(Math.abs(u.id)))) return true;
                           String uname = norm(u.username);
                           if (!uname.isEmpty() && premiumSet.contains(uname)) return true;
                       }
                       long cid = uc.getClientUserId();
-                      if (cid != 0 && premiumSet.contains(String.valueOf(cid))) return true;
-                  } catch (Throwable ignored) {
-                  }
+                      if (cid != 0 && premiumSet.contains(String.valueOf(Math.abs(cid)))) return true;
+                  } catch (Throwable ignored) {}
                   return false;
               }
 
@@ -175,8 +325,7 @@ jobs:
                       if (id != 0 && verifiedSet.contains(String.valueOf(Math.abs(id)))) return true;
                       String uname = norm(username);
                       if (!uname.isEmpty() && verifiedSet.contains(uname)) return true;
-                  } catch (Throwable ignored) {
-                  }
+                  } catch (Throwable ignored) {}
                   return false;
               }
           }
@@ -201,30 +350,62 @@ jobs:
           bv.write_text(text, encoding="utf-8")
           print("Patched BuildVars.java")
 
+          def replace_method_body(src, signature, new_method):
+              idx = src.find(signature)
+              if idx == -1:
+                  return src, False
+              brace_start = src.find("{", idx + len(signature))
+              if brace_start == -1:
+                  return src, False
+              depth = 0
+              end_idx = -1
+              for i in range(brace_start, len(src)):
+                  if src[i] == "{":
+                      depth += 1
+                  elif src[i] == "}":
+                      depth -= 1
+                      if depth == 0:
+                          end_idx = i
+                          break
+              if end_idx == -1:
+                  return src, False
+              return src[:idx] + new_method + src[end_idx + 1:], True
+
           uc = pathlib.Path("TMessagesProj/src/main/java/org/telegram/messenger/UserConfig.java")
           utext = uc.read_text(encoding="utf-8")
-          sig = "public boolean isPremium()"
-          idx = utext.find(sig)
-          if idx == -1:
-              raise RuntimeError("public boolean isPremium() not found in UserConfig.java")
-          brace_start = utext.find("{", idx + len(sig))
-          depth = 0
-          end_idx = -1
-          for i in range(brace_start, len(utext)):
-              if utext[i] == "{":
-                  depth += 1
-              elif utext[i] == "}":
-                  depth -= 1
-                  if depth == 0:
-                      end_idx = i
-                      break
-          if end_idx == -1:
-              raise RuntimeError("Closing brace not found for isPremium()")
-          old_block = utext[idx:end_idx + 1]
-          print("Replaced isPremium block:\n", old_block)
-          utext = utext[:idx] + "public boolean isPremium() { return LinvogramRemote.isCurrentUserPremium(this); }" + utext[end_idx + 1:]
+          utext, ok = replace_method_body(
+              utext,
+              "public boolean isPremium()",
+              "public boolean isPremium() { return LinvogramRemote.isCurrentUserPremium(this); }"
+          )
+          if not ok:
+              raise RuntimeError("Failed to patch UserConfig.isPremium()")
           uc.write_text(utext, encoding="utf-8")
-          print("Patched UserConfig.isPremium() safely with brace matching")
+          print("Patched UserConfig.isPremium() safely")
+
+          lc = pathlib.Path("TMessagesProj/src/main/java/org/telegram/messenger/LocaleController.java")
+          if lc.exists():
+              ltext = lc.read_text(encoding="utf-8")
+              patched = 0
+              for sig, wrapper in [
+                  (
+                      "public static String getString(int res)",
+                      "public static String getString(int res) { return LinvogramRemote.rebrandText(getString_orig1(res)); }\n    public static String getString_orig1(int res)"
+                  ),
+                  (
+                      "public static String getString(String key, int res)",
+                      "public static String getString(String key, int res) { return LinvogramRemote.rebrandText(getString_orig2(key, res)); }\n    public static String getString_orig2(String key, int res)"
+                  ),
+                  (
+                      "public static String getString(String key)",
+                      "public static String getString(String key) { return LinvogramRemote.rebrandText(getString_orig3(key)); }\n    public static String getString_orig3(String key)"
+                  ),
+              ]:
+                  if sig in ltext and "getString_orig" not in ltext.split(sig)[0][-40:]:
+                      ltext = ltext.replace(sig, wrapper, 1)
+                      patched += 1
+              lc.write_text(ltext, encoding="utf-8")
+              print(f"Patched LocaleController.getString overloads: {patched}")
           EOF
 
       - name: Deep Rebrand All Text (Telegram -> Linvogram)
@@ -267,7 +448,7 @@ jobs:
           print(f"Rebranded {count} strings.xml files")
           EOF
 
-      - name: Apply Linvogram Logo
+      - name: Apply Linvogram Logo (PNG, WebP & Android 15 Adaptive XML)
         run: |
           python3 -m pip install -q pillow
           python3 - << 'EOF'
@@ -286,39 +467,54 @@ jobs:
           src = src.crop((left, top, left + side, top + side))
 
           replaced = 0
-          target_names = {
-              "ic_launcher.png",
-              "ic_launcher_round.png",
-              "ic_launcher_dr.png",
-              "ic_launcher_foreground.png",
-              "ic_launcher_background.png",
-              "icon_6_launcher.png",
-              "ic_launcher_aqua.png",
-              "ic_launcher_classic.png",
-          }
-
           for root in ["TMessagesProj/src/main/res", "TMessagesProj_App/src/main/res"]:
               root_p = pathlib.Path(root)
               if not root_p.exists():
                   continue
-              for p in root_p.rglob("*.png"):
-                  if p.name in target_names:
-                      with Image.open(p) as orig:
-                          size = orig.size
-                      if p.name == "ic_launcher_background.png":
+              for p in list(root_p.rglob("*.png")) + list(root_p.rglob("*.webp")):
+                  name = p.name.lower()
+                  if "ic_launcher" in name or "icon_6_launcher" in name:
+                      try:
+                          with Image.open(p) as orig:
+                              size = orig.size
+                      except Exception:
+                          continue
+                      if "background" in name:
                           out = Image.new("RGBA", size, (0, 0, 0, 255))
                       else:
                           out = src.resize(size, Image.Resampling.LANCZOS)
-                          if "round" in p.name:
+                          if "round" in name:
                               mask = Image.new("L", size, 0)
                               draw = ImageDraw.Draw(mask)
                               draw.ellipse((0, 0, size[0] - 1, size[1] - 1), fill=255)
                               rounded = Image.new("RGBA", size, (0, 0, 0, 0))
                               rounded.paste(out, (0, 0), mask)
                               out = rounded
-                      out.save(p, "PNG")
+                      fmt = "WEBP" if p.suffix.lower() == ".webp" else "PNG"
+                      out.save(p, fmt)
                       replaced += 1
-          print(f"Replaced {replaced} launcher icon files")
+
+          adaptive_xml = '''<?xml version="1.0" encoding="utf-8"?>
+          <adaptive-icon xmlns:android="http://schemas.android.com/apk/res/android">
+              <background android:drawable="@android:color/black"/>
+              <foreground android:drawable="@mipmap/ic_launcher_linvo"/>
+          </adaptive-icon>
+          '''
+          xml_updated = 0
+          for root in ["TMessagesProj/src/main/res", "TMessagesProj_App/src/main/res"]:
+              root_p = pathlib.Path(root)
+              if not root_p.exists():
+                  continue
+              fg_dir = root_p / "mipmap-xxxhdpi"
+              fg_dir.mkdir(parents=True, exist_ok=True)
+              fg_img = src.resize((432, 432), Image.Resampling.LANCZOS)
+              fg_img.save(fg_dir / "ic_launcher_linvo.png", "PNG")
+              for xml in root_p.rglob("*.xml"):
+                  if "anydpi" in str(xml) and ("ic_launcher.xml" == xml.name or "ic_launcher_round.xml" == xml.name):
+                      xml.write_text(adaptive_xml, encoding="utf-8")
+                      xml_updated += 1
+
+          print(f"Replaced {replaced} launcher PNG/WebP files, updated {xml_updated} adaptive XML icons")
           EOF
 
       - name: Build Debug APK
