@@ -785,14 +785,15 @@ jobs:
           ia = pathlib.Path("TMessagesProj/src/main/java/org/telegram/ui/IntroActivity.java")
           assert ia.exists(), "IntroActivity.java not found"
           itext = ia.read_text(encoding="utf-8")
-          m_tv_field = re.search(r'(private\s+TextureView\s+textureView\s*;)', itext)
-          assert m_tv_field is not None, "IntroActivity textureView field not found"
-          itext = itext[:m_tv_field.end()] + "\n    private android.widget.ImageView lgIntroLogo;" + itext[m_tv_field.end():]
+          m_cls = re.search(r'(public\s+class\s+IntroActivity\b[^{]*\{)', itext)
+          assert m_cls is not None, "IntroActivity class declaration not found"
+          itext = itext[:m_cls.end()] + "\n    private android.widget.ImageView lgIntroLogo;\n    private android.view.View lgIntroTexture;" + itext[m_cls.end():]
 
           m_intro = re.search(r'(frameLayout2\.addView\(textureView\b[^;]*;)', itext)
           assert m_intro is not None, "IntroActivity textureView addView not found"
           intro_snippet = (
               m_intro.group(1) + "\n"
+              "        lgIntroTexture = textureView;\n"
               "        textureView.setAlpha(0f);\n"
               "        lgIntroLogo = new android.widget.ImageView(frameLayout2.getContext());\n"
               "        lgIntroLogo.setImageResource(org.telegram.messenger.R.drawable.linvogram_intro_logo);\n"
@@ -805,9 +806,9 @@ jobs:
           assert m_scroll is not None, "IntroActivity onPageScrolled not found"
           p_var, off_var = m_scroll.group(2), m_scroll.group(3)
           scroll_inject = (
-              f"\n                if (lgIntroLogo != null && textureView != null) {{"
+              f"\n                if (lgIntroLogo != null && lgIntroTexture != null) {{"
               f" float lgA = ({p_var} == 0) ? Math.max(0f, 1f - {off_var} * 2.5f) : 0f;"
-              f" lgIntroLogo.setAlpha(lgA); textureView.setAlpha(1f - lgA); }}\n"
+              f" lgIntroLogo.setAlpha(lgA); lgIntroTexture.setAlpha(1f - lgA); }}\n"
           )
           itext = itext[:m_scroll.end()] + scroll_inject + itext[m_scroll.end():]
 
