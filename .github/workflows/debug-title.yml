@@ -1,0 +1,46 @@
+name: Find Top-Left Title (20s Check)
+
+on:
+  workflow_dispatch:
+
+jobs:
+  inspect:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 1
+
+      - name: Locate exact top-left Telegram title source
+        run: |
+          python3 - << 'EOF'
+          import pathlib, re
+
+          def show_matches(path_str, pattern, label, limit=30):
+              p = pathlib.Path(path_str)
+              if not p.exists():
+                  print(f"=== {label}: NOT FOUND ({path_str}) ===")
+                  return
+              print(f"=== {label} ===")
+              c = 0
+              for i, line in enumerate(p.read_text(encoding="utf-8", errors="ignore").splitlines(), 1):
+                  if re.search(pattern, line):
+                      print(f"  L{i}: {line.strip()[:140]}")
+                      c += 1
+                      if c >= limit:
+                          break
+
+          show_matches("TMessagesProj/src/main/java/org/telegram/ui/DialogsActivity.java", r"AppName|Updating|Connecting|setTitle|\"Telegram\"", "DialogsActivity.java", 40)
+          show_matches("TMessagesProj/src/main/java/org/telegram/ui/Stories/DialogStoriesCell.java", r"title|AppName|setText|Telegram", "DialogStoriesCell.java", 35)
+          show_matches("TMessagesProj/src/main/java/org/telegram/ui/MainTabsActivity.java", r"title|AppName|setText|Telegram", "MainTabsActivity.java", 25)
+          show_matches("TMessagesProj_App/build.gradle", r"AppName|Telegram|resValue|manifestPlaceholders", "TMessagesProj_App/build.gradle", 25)
+          show_matches("TMessagesProj/build.gradle", r"AppName|Telegram|resValue|manifestPlaceholders", "TMessagesProj/build.gradle", 25)
+
+          print("=== Any other Java file in ui/ mentioning AppNameBeta or AppName ===")
+          for jf in pathlib.Path("TMessagesProj/src/main/java/org/telegram/ui").rglob("*.java"):
+              txt = jf.read_text(encoding="utf-8", errors="ignore")
+              if "AppName" in txt:
+                  for i, line in enumerate(txt.splitlines(), 1):
+                      if "AppName" in line:
+                          print(f"  {jf.name}:L{i}: {line.strip()[:130]}")
+          EOF
