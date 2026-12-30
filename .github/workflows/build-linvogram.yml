@@ -61,6 +61,7 @@ jobs:
           import java.util.HashMap;
           import java.util.HashSet;
           import java.util.Iterator;
+          import java.util.List;
           import java.util.Map;
           import java.util.Set;
           import java.util.regex.Matcher;
@@ -207,9 +208,9 @@ jobs:
 
                               premiumSet = newPremium;
                               verifiedSet = newVerified;
-                              // Merge local styles so unsynced local changes aren't wiped
-                              Map<String, JSONObject> merged = new HashMap<>(stylesMap);
-                              merged.putAll(newStyles);
+                              // Keep local edits taking priority over older server snapshot
+                              Map<String, JSONObject> merged = new HashMap<>(newStyles);
+                              merged.putAll(stylesMap);
                               stylesMap = merged;
                               loadedFromPrefs = true;
 
@@ -251,15 +252,41 @@ jobs:
                           } catch (Throwable ignored) {}
 
                           Integer colorVal = null;
+                          long emojiVal = 0L;
+
+                          // Layer 200+: account.updateColor has `PeerColor color` object (containing int color, long background_emoji_id, int flags)
+                          // Legacy layers: `int color` and `long background_emoji_id` directly on obj
                           try {
                               Field cf = obj.getClass().getField("color");
-                              colorVal = cf.getInt(obj);
-                          } catch (Throwable ignored) {}
-
-                          long emojiVal = 0L;
-                          try {
-                              Field ef = obj.getClass().getField("background_emoji_id");
-                              emojiVal = ef.getLong(obj);
+                              if (cf.getType() == int.class || cf.getType() == Integer.class) {
+                                  int reqFlags = 0;
+                                  try { reqFlags = obj.getClass().getField("flags").getInt(obj); } catch (Throwable ignored) {}
+                                  if ((reqFlags & 4) != 0) {
+                                      colorVal = cf.getInt(obj);
+                                  }
+                                  try {
+                                      Field ef = obj.getClass().getField("background_emoji_id");
+                                      emojiVal = ef.getLong(obj);
+                                  } catch (Throwable ignored) {}
+                              } else {
+                                  Object peerColorObj = cf.get(obj);
+                                  if (peerColorObj != null) {
+                                      int pcFlags = 0;
+                                      try { pcFlags = peerColorObj.getClass().getField("flags").getInt(peerColorObj); } catch (Throwable ignored) {}
+                                      try {
+                                          int c = peerColorObj.getClass().getField("color").getInt(peerColorObj);
+                                          if ((pcFlags & 1) != 0 || c >= 0) {
+                                              colorVal = c;
+                                          }
+                                      } catch (Throwable ignored) {}
+                                      try {
+                                          long e = peerColorObj.getClass().getField("background_emoji_id").getLong(peerColorObj);
+                                          if ((pcFlags & 2) != 0 || e != 0L) {
+                                              emojiVal = e;
+                                          }
+                                      } catch (Throwable ignored) {}
+                                  }
+                              }
                           } catch (Throwable ignored) {}
 
                           Integer existingProfile = getExistingStyleInt(u, "profile_color");
@@ -336,9 +363,9 @@ jobs:
                       final String payload = new JSONObject()
                           .put("tg_id", tgId != 0 ? String.valueOf(Math.abs(tgId)) : "")
                           .put("username", uname)
-                          .put("profile_color", profileColor)
+                          .put("profile_color", profileColor != null ? profileColor : JSONObject.NULL)
                           .put("profile_emoji_id", profileEmoji)
-                          .put("name_color", nameColor)
+                          .put("name_color", nameColor != null ? nameColor : JSONObject.NULL)
                           .put("name_emoji_id", nameEmoji)
                           .toString();
 
@@ -366,6 +393,15 @@ jobs:
               public static TLRPC.User applyToUserReturn(TLRPC.User u) {
                   applyToUser(u);
                   return u;
+              }
+
+              public static void applyToUsers(List<TLRPC.User> users) {
+                  if (users == null) return;
+                  try {
+                      for (int i = 0; i < users.size(); i++) {
+                          applyToUser(users.get(i));
+                      }
+                  } catch (Throwable ignored) {}
               }
 
               public static void applyToUser(TLRPC.User u) {
@@ -511,7 +547,7 @@ jobs:
                   return src, False
               return src[:brace_start + 1] + "\n        " + injection + "\n" + src[brace_start + 1:], True
 
-          # 1. Hook UserConfig.isPremium()
+          # 1. Hook UserConfig.isPremium() AND UserConfig.getCurrentUser()
           uc = pathlib.Path("TMessagesProj/src/main/java/org/telegram/messenger/UserConfig.java")
           utext = uc.read_text(encoding="utf-8")
           utext, ok = replace_method_body(
@@ -519,37 +555,48 @@ jobs:
               "public boolean isPremium()",
               "public boolean isPremium() { return LinvogramRemote.isCurrentUserPremium(this); }"
           )
-          if not ok:
-              raise RuntimeError("Failed to patch UserConfig.isPremium()")
+          assert ok, "Failed to patch UserConfig.isPremium()"
+          m_cu = re.search(r'^([ \t]*)public TLRPC\.User getCurrentUser\(\)\s*\{', utext, re.MULTILINE)
+          assert m_cu is not None, "Failed to find UserConfig.getCurrentUser()"
+          cu_ind = m_cu.group(1)
+          cu_repl = (
+              f"{cu_ind}public TLRPC.User getCurrentUser() {{ return LinvogramRemote.applyToUserReturn(getCurrentUser_lgorig()); }}\n"
+              f"{cu_ind}public TLRPC.User getCurrentUser_lgorig() {{"
+          )
+          utext = utext[:m_cu.start()] + cu_repl + utext[m_cu.end():]
           uc.write_text(utext, encoding="utf-8")
-          print("Patched UserConfig.isPremium()")
+          print("Patched UserConfig.isPremium() and getCurrentUser()")
 
-          # 2. Hook MessagesController.getUser(Long), putUser, putChat -> Profile Color & Blue Tick persist everywhere!
+          # 2. Hook MessagesController.getUser(Long), putUser, putUsers, putChat -> Profile Color & Blue Tick persist everywhere!
           mc = pathlib.Path("TMessagesProj/src/main/java/org/telegram/messenger/MessagesController.java")
-          if mc.exists():
-              mtext = mc.read_text(encoding="utf-8")
-              m_get = re.search(r'^([ \t]*)public TLRPC\.User getUser\(Long (\w+)\)\s*\{', mtext, re.MULTILINE)
-              g_ok = False
-              if m_get:
-                  ind, var = m_get.group(1), m_get.group(2)
-                  repl = (
-                      f"{ind}public TLRPC.User getUser(Long {var}) {{ return LinvogramRemote.applyToUserReturn(getUser_lgorig({var})); }}\n"
-                      f"{ind}public TLRPC.User getUser_lgorig(Long {var}) {{"
-                  )
-                  mtext = mtext[:m_get.start()] + repl + mtext[m_get.end():]
-                  g_ok = True
-              mtext, u_ok = inject_after_open_brace(
-                  mtext,
-                  "public boolean putUser(TLRPC.User user, boolean fromCache)",
-                  "LinvogramRemote.applyToUser(user);"
-              )
-              mtext, c_ok = inject_after_open_brace(
-                  mtext,
-                  "public void putChat(TLRPC.Chat chat, boolean fromCache)",
-                  "LinvogramRemote.applyToChat(chat);"
-              )
-              mc.write_text(mtext, encoding="utf-8")
-              print(f"Patched MessagesController: getUser={g_ok}, putUser={u_ok}, putChat={c_ok}")
+          assert mc.exists(), "MessagesController.java not found"
+          mtext = mc.read_text(encoding="utf-8")
+          m_get = re.search(r'^([ \t]*)public TLRPC\.User getUser\(Long (\w+)\)\s*\{', mtext, re.MULTILINE)
+          assert m_get is not None, "MessagesController.getUser(Long) not found"
+          ind, var = m_get.group(1), m_get.group(2)
+          repl = (
+              f"{ind}public TLRPC.User getUser(Long {var}) {{ return LinvogramRemote.applyToUserReturn(getUser_lgorig({var})); }}\n"
+              f"{ind}public TLRPC.User getUser_lgorig(Long {var}) {{"
+          )
+          mtext = mtext[:m_get.start()] + repl + mtext[m_get.end():]
+          mtext, u_ok = inject_after_open_brace(
+              mtext,
+              "public boolean putUser(TLRPC.User user, boolean fromCache)",
+              "LinvogramRemote.applyToUser(user);"
+          )
+          mtext, us_ok = inject_after_open_brace(
+              mtext,
+              "public void putUsers(ArrayList<TLRPC.User> users, boolean fromCache)",
+              "LinvogramRemote.applyToUsers(users);"
+          )
+          mtext, c_ok = inject_after_open_brace(
+              mtext,
+              "public void putChat(TLRPC.Chat chat, boolean fromCache)",
+              "LinvogramRemote.applyToChat(chat);"
+          )
+          assert u_ok, "MessagesController.putUser not matched"
+          mc.write_text(mtext, encoding="utf-8")
+          print(f"Patched MessagesController: getUser=True, putUser={u_ok}, putUsers={us_ok}, putChat={c_ok}")
 
           # 3. Hook ConnectionsManager.sendRequestInternal (private/public) to save Profile/Name Color + Emoji
           cm = pathlib.Path("TMessagesProj/src/main/java/org/telegram/tgnet/ConnectionsManager.java")
@@ -570,11 +617,11 @@ jobs:
           cm.write_text(cmtext, encoding="utf-8")
           print(f"Patched ConnectionsManager ({m_cm.group(0)})")
 
-          # 4. Annotation-safe LocaleController rebrand
+          # 4. Annotation-safe LocaleController rebrand + scrub cloud langpack localeValues!
           lc = pathlib.Path("TMessagesProj/src/main/java/org/telegram/messenger/LocaleController.java")
           ltext = lc.read_text(encoding="utf-8")
           method_re = re.compile(
-              r'^([ \t]*)(public|private)\s+(static\s+)?String\s+(getString|getStringInternal|getServerString|formatString|formatStringSimple)\s*\(([^)]*)\)\s*\{',
+              r'^([ \t]*)(?:@\w+(?:\([^)]*\))?\s+)*(public|private)\s+(?:final\s+)?(static\s+)?String\s+(getString|getStringInternal|getServerString|formatString|formatStringSimple)\s*\(([^)]*)\)\s*\{',
               re.MULTILINE
           )
           wrapped_count = 0
@@ -613,8 +660,15 @@ jobs:
 
           out_parts.append(ltext[last_end:])
           ltext = "".join(out_parts)
+          # Also scrub localeValues whenever getLocaleFileStrings returns a map
+          ltext = re.sub(
+              r'(return\s+stringMap\s*;)',
+              r'LinvogramRemote.scrubMap(stringMap); \1',
+              ltext
+          )
           ltext = ltext.replace('return "Telegram";', 'return "Linvogram";')
           ltext = ltext.replace('return "Telegram Beta";', 'return "Linvogram";')
+          assert wrapped_count >= 5, f"Expected >=5 LocaleController methods wrapped, got {wrapped_count}"
           lc.write_text(ltext, encoding="utf-8")
           print(f"Patched LocaleController methods total: {wrapped_count}")
 
@@ -631,97 +685,114 @@ jobs:
                   print("Patched AndroidUtilities.replaceTags")
               au.write_text(atext, encoding="utf-8")
 
-          # 6. ActionBar.setTitle AND SimpleTextView.setText -> GUARANTEES top-left "Linvogram" header!
+          # 6. ActionBar (setTitle + setTitleAnimated), SimpleTextView, AnimatedTextView (+ AnimatedTextDrawable)
+          # Annotation-safe regex so @Nullable / final CharSequence is never missed!
+          cs_param = r'(?:@\w+\s+)*(?:final\s+)?CharSequence\s+(\w+)'
+
           ab = pathlib.Path("TMessagesProj/src/main/java/org/telegram/ui/ActionBar/ActionBar.java")
-          if ab.exists():
-              abtext = ab.read_text(encoding="utf-8")
-              ab_count = [0]
-              ab_re = re.compile(r'(public void setTitle\(CharSequence (\w+)[^)]*\)\s*\{)')
-              def ab_repl(m):
-                  ab_count[0] += 1
-                  var = m.group(2)
-                  return m.group(1) + f"\n        {var} = org.telegram.messenger.LinvogramRemote.rebrandCharSequence({var});\n"
-              abtext = ab_re.sub(ab_repl, abtext)
-              ab.write_text(abtext, encoding="utf-8")
-              print(f"Patched ActionBar.setTitle overloads: {ab_count[0]}")
+          assert ab.exists(), "ActionBar.java not found"
+          abtext = ab.read_text(encoding="utf-8")
+          ab_count = [0]
+          ab_re = re.compile(rf'(public\s+(?:void|boolean)\s+(?:setTitle|setTitleAnimated)\s*\({cs_param}[^)]*\)\s*\{{)')
+          def ab_repl(m):
+              ab_count[0] += 1
+              var = m.group(2)
+              return m.group(1) + f"\n        {var} = org.telegram.messenger.LinvogramRemote.rebrandCharSequence({var});\n"
+          abtext = ab_re.sub(ab_repl, abtext)
+          assert ab_count[0] >= 1, "ActionBar setTitle/setTitleAnimated not matched!"
+          ab.write_text(abtext, encoding="utf-8")
+          print(f"Patched ActionBar setTitle/setTitleAnimated overloads: {ab_count[0]}")
 
           stv = pathlib.Path("TMessagesProj/src/main/java/org/telegram/ui/ActionBar/SimpleTextView.java")
-          if stv.exists():
-              stext = stv.read_text(encoding="utf-8")
-              st_count = [0]
-              st_re = re.compile(r'(public boolean setText\(CharSequence (\w+)[^)]*\)\s*\{)')
-              def st_repl(m):
-                  st_count[0] += 1
-                  var = m.group(2)
-                  return m.group(1) + f"\n        {var} = org.telegram.messenger.LinvogramRemote.rebrandCharSequence({var});\n"
-              stext = st_re.sub(st_repl, stext)
-              stv.write_text(stext, encoding="utf-8")
-              print(f"Patched SimpleTextView.setText overloads: {st_count[0]}")
+          assert stv.exists(), "SimpleTextView.java not found"
+          stext = stv.read_text(encoding="utf-8")
+          st_count = [0]
+          st_re = re.compile(rf'(public\s+(?:boolean|void)\s+setText\s*\({cs_param}[^)]*\)\s*\{{)')
+          def st_repl(m):
+              st_count[0] += 1
+              var = m.group(2)
+              return m.group(1) + f"\n        {var} = org.telegram.messenger.LinvogramRemote.rebrandCharSequence({var});\n"
+          stext = st_re.sub(st_repl, stext)
+          assert st_count[0] >= 1, "SimpleTextView.setText not matched!"
+          stv.write_text(stext, encoding="utf-8")
+          print(f"Patched SimpleTextView.setText overloads: {st_count[0]}")
 
           atv = pathlib.Path("TMessagesProj/src/main/java/org/telegram/ui/Components/AnimatedTextView.java")
-          if atv.exists():
-              atext2 = atv.read_text(encoding="utf-8")
-              at_count = [0]
-              at_re = re.compile(r'(public void setText\(CharSequence (\w+)[^)]*\)\s*\{)')
-              def at_repl(m):
-                  at_count[0] += 1
-                  var = m.group(2)
-                  return m.group(1) + f"\n        {var} = org.telegram.messenger.LinvogramRemote.rebrandCharSequence({var});\n"
-              atext2 = at_re.sub(at_repl, atext2)
-              atv.write_text(atext2, encoding="utf-8")
-              print(f"Patched AnimatedTextView.setText overloads: {at_count[0]}")
+          assert atv.exists(), "AnimatedTextView.java not found"
+          atext2 = atv.read_text(encoding="utf-8")
+          at_count = [0]
+          at_re = re.compile(rf'(public\s+(?:void|boolean)\s+setText\s*\({cs_param}[^)]*\)\s*\{{)')
+          def at_repl(m):
+              at_count[0] += 1
+              var = m.group(2)
+              return m.group(1) + f"\n        {var} = org.telegram.messenger.LinvogramRemote.rebrandCharSequence({var});\n"
+          atext2 = at_re.sub(at_repl, atext2)
+          assert at_count[0] >= 2, f"Expected >=2 AnimatedTextView/Drawable setText overloads, got {at_count[0]}"
+          atv.write_text(atext2, encoding="utf-8")
+          print(f"Patched AnimatedTextView + AnimatedTextDrawable setText overloads: {at_count[0]}")
 
-          # 7. DialogsActivity header fallback
+          # 7. DialogsActivity header: replace AppNameBeta / AppName calls directly with "Linvogram"
           da = pathlib.Path("TMessagesProj/src/main/java/org/telegram/ui/DialogsActivity.java")
-          if da.exists():
-              dtext = da.read_text(encoding="utf-8")
-              dtext2 = dtext.replace('"Telegram Beta"', '"Linvogram"').replace('"Telegram"', '"Linvogram"')
-              if dtext2 != dtext:
-                  da.write_text(dtext2, encoding="utf-8")
-                  print("Replaced literal Telegram in DialogsActivity.java")
+          assert da.exists(), "DialogsActivity.java not found"
+          dtext = da.read_text(encoding="utf-8")
+          dtext2 = re.sub(r'LocaleController\.getString\([^)]*R\.string\.AppName(?:Beta)?[^)]*\)', '"Linvogram"', dtext)
+          dtext2 = dtext2.replace('"Telegram Beta"', '"Linvogram"').replace('"Telegram"', '"Linvogram"')
+          da.write_text(dtext2, encoding="utf-8")
+          print(f"Patched DialogsActivity.java (changed={dtext2 != dtext})")
 
-          # 8. IntroActivity: Replace Welcome Screen logo AND force title "Linvogram"
+          # 8. IntroActivity: Replace Welcome Screen logo AND force Page 1 title = "Linvogram"
           ia = pathlib.Path("TMessagesProj/src/main/java/org/telegram/ui/IntroActivity.java")
-          if ia.exists():
-              itext = ia.read_text(encoding="utf-8")
-              m_intro = re.search(r'(frameLayout2\.addView\(textureView\b[^;]*;)', itext)
-              if m_intro:
-                  intro_snippet = (
-                      m_intro.group(1) + "\n"
-                      "        textureView.setAlpha(0f);\n"
-                      "        android.widget.ImageView lgIntroLogo = new android.widget.ImageView(frameLayout2.getContext());\n"
-                      "        lgIntroLogo.setImageResource(org.telegram.messenger.R.drawable.linvogram_intro_logo);\n"
-                      "        lgIntroLogo.setScaleType(android.widget.ImageView.ScaleType.FIT_CENTER);\n"
-                      "        frameLayout2.addView(lgIntroLogo, LayoutHelper.createFrame(150, 150, android.view.Gravity.CENTER));\n"
+          assert ia.exists(), "IntroActivity.java not found"
+          itext = ia.read_text(encoding="utf-8")
+          m_intro = re.search(r'(frameLayout2\.addView\(textureView\b[^;]*;)', itext)
+          assert m_intro is not None, "IntroActivity textureView addView not found"
+          intro_snippet = (
+              m_intro.group(1) + "\n"
+              "        textureView.setAlpha(0f);\n"
+              "        android.widget.ImageView lgIntroLogo = new android.widget.ImageView(frameLayout2.getContext());\n"
+              "        lgIntroLogo.setImageResource(org.telegram.messenger.R.drawable.linvogram_intro_logo);\n"
+              "        lgIntroLogo.setScaleType(android.widget.ImageView.ScaleType.FIT_CENTER);\n"
+              "        frameLayout2.addView(lgIntroLogo, LayoutHelper.createFrame(150, 150, android.view.Gravity.CENTER));\n"
+          )
+          itext = itext[:m_intro.start()] + intro_snippet + itext[m_intro.end():]
+
+          # Force every Page1Title / AppName reference in IntroActivity to "Linvogram"
+          itext = re.sub(r'(?:LocaleController\.)?getString\([^)]*R\.string\.(?:Page1Title|AppName|AppNameBeta)[^)]*\)', '"Linvogram"', itext)
+          itext = itext.replace('"Telegram Beta"', '"Linvogram"').replace('"Telegram"', '"Linvogram"')
+
+          # Wrap headerTextView.setText(...) AND force position == 0 to "Linvogram"
+          ht_count = [0]
+          def ht_repl(m):
+              ht_count[0] += 1
+              arg = m.group(1).strip()
+              if "titles[" in arg:
+                  return f"headerTextView.setText(position == 0 ? \"Linvogram\" : org.telegram.messenger.LinvogramRemote.rebrandCharSequence({arg}))"
+              return f"headerTextView.setText(org.telegram.messenger.LinvogramRemote.rebrandCharSequence({arg}))"
+          itext = re.sub(r'headerTextView\.setText\(([^;]+)\)', ht_repl, itext)
+          assert ht_count[0] >= 1, "IntroActivity headerTextView.setText not matched!"
+
+          itext = itext.replace(
+              "messageTextView.setText(AndroidUtilities.replaceTags(messages[position]));",
+              "messageTextView.setText(AndroidUtilities.replaceTags(String.valueOf(org.telegram.messenger.LinvogramRemote.rebrandCharSequence(messages[position]))));"
+          )
+          ia.write_text(itext, encoding="utf-8")
+          print(f"Patched IntroActivity logo + headerTextView ({ht_count[0]} calls)")
+
+          # 9. Patch ALL build.gradle / *.gradle / *.kts (both double AND single quotes!)
+          for pat in ("*.gradle", "*.gradle.kts"):
+              for gf in pathlib.Path(".").rglob(pat):
+                  if "/build/" in str(gf) or "/.git/" in str(gf):
+                      continue
+                  graw = gf.read_text(encoding="utf-8")
+                  gnew = (graw
+                      .replace('"Telegram Beta"', '"Linvogram"')
+                      .replace('"Telegram"', '"Linvogram"')
+                      .replace("'Telegram Beta'", "'Linvogram'")
+                      .replace("'Telegram'", "'Linvogram'")
                   )
-                  itext = itext[:m_intro.start()] + intro_snippet + itext[m_intro.end():]
-                  print("Patched IntroActivity welcome screen logo")
-
-              # Catch EVERY headerTextView.setText(...) in IntroActivity
-              ht_count = [0]
-              def ht_repl(m):
-                  ht_count[0] += 1
-                  return f"headerTextView.setText(org.telegram.messenger.LinvogramRemote.rebrandCharSequence({m.group(1)}))"
-              itext = re.sub(r'headerTextView\.setText\(([^;]+)\)', ht_repl, itext)
-              print(f"Patched IntroActivity headerTextView.setText calls: {ht_count[0]}")
-
-              itext = itext.replace(
-                  "messageTextView.setText(AndroidUtilities.replaceTags(messages[position]));",
-                  "messageTextView.setText(AndroidUtilities.replaceTags(String.valueOf(org.telegram.messenger.LinvogramRemote.rebrandCharSequence(messages[position]))));"
-              )
-              itext = re.sub(r'(?:LocaleController\.)?getString\([^)]*Page1Title[^)]*\)', '"Linvogram"', itext)
-              itext = itext.replace('"Telegram"', '"Linvogram"')
-              ia.write_text(itext, encoding="utf-8")
-
-          # 9. Patch gradle resValue AppName if present
-          for gf in pathlib.Path(".").rglob("build.gradle"):
-              if "/build/" in str(gf) or "/.git/" in str(gf):
-                  continue
-              graw = gf.read_text(encoding="utf-8")
-              gnew = graw.replace('"Telegram Beta"', '"Linvogram"').replace('"Telegram"', '"Linvogram"')
-              if gnew != graw:
-                  gf.write_text(gnew, encoding="utf-8")
-                  print(f"Patched AppName in {gf}")
+                  if gnew != graw:
+                      gf.write_text(gnew, encoding="utf-8")
+                      print(f"Patched AppName in {gf}")
           EOF
 
       - name: Deep Rebrand All Text (Telegram -> Linvogram)
@@ -750,10 +821,13 @@ jobs:
           string_tag_re = re.compile(r'(<string\b[^>]*>)(.*?)(</string>)', re.DOTALL)
 
           count = 0
-          for xml in pathlib.Path(".").rglob("strings.xml"):
-              if "/build/" in str(xml) or "/.git/" in str(xml):
+          for xml in pathlib.Path(".").rglob("*.xml"):
+              s = str(xml)
+              if "/build/" in s or "/.git/" in s or "/values" not in s:
                   continue
               raw = xml.read_text(encoding="utf-8")
+              if "<string" not in raw:
+                  continue
               new = string_tag_re.sub(
                   lambda m: m.group(1) + replace_text_safely(m.group(2)) + m.group(3),
                   raw
@@ -761,7 +835,20 @@ jobs:
               if new != raw:
                   xml.write_text(new, encoding="utf-8")
                   count += 1
-          print(f"Rebranded {count} strings.xml files")
+          print(f"Rebranded {count} values/*.xml files")
+
+          # Fail-fast verification: ensure ZERO AppName / AppNameBeta / Page1Title still say Telegram
+          bad = []
+          for xml in pathlib.Path(".").rglob("*.xml"):
+              s = str(xml)
+              if "/build/" in s or "/.git/" in s or "/values" not in s:
+                  continue
+              raw = xml.read_text(encoding="utf-8")
+              for m in re.finditer(r'<string\b[^>]*name="(AppName|AppNameBeta|Page1Title)"[^>]*>(.*?)</string>', raw, re.DOTALL):
+                  if "Telegram" in m.group(2):
+                      bad.append(f"{xml}: {m.group(1)}={m.group(2)}")
+          assert not bad, f"Unrebranded AppName/Page1Title found: {bad[:10]}"
+          print("Verified: 0 AppName/AppNameBeta/Page1Title XML entries still contain Telegram")
           EOF
 
       - name: Apply Linvogram Logo (Launcher + Welcome Screen + Android 15 Splash Screen)
