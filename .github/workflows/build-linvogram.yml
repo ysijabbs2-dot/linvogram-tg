@@ -114,6 +114,10 @@ jobs:
                   return rebrandText(raw);
               }
 
+              public static String rebrand(String s) { return rebrandText(s); }
+              public static CharSequence rebrand(CharSequence cs) { return rebrandCharSequence(cs); }
+              public static int rebrand(int res) { return res; }
+
               private static String replaceWords(String p) {
                   return p.replace("Telegram Beta", "Linvogram")
                           .replace("Telegram Web", "Linvogram Web")
@@ -731,30 +735,81 @@ jobs:
           atv.write_text(atext2, encoding="utf-8")
           print(f"Patched AnimatedTextView + AnimatedTextDrawable setText overloads: {at_count[0]}")
 
-          # 7. DialogsActivity header: replace AppNameBeta / AppName calls directly with "Linvogram"
-          da = pathlib.Path("TMessagesProj/src/main/java/org/telegram/ui/DialogsActivity.java")
-          assert da.exists(), "DialogsActivity.java not found"
-          dtext = da.read_text(encoding="utf-8")
-          dtext2 = re.sub(r'LocaleController\.getString\([^)]*R\.string\.AppName(?:Beta)?[^)]*\)', '"Linvogram"', dtext)
-          dtext2 = dtext2.replace('"Telegram Beta"', '"Linvogram"').replace('"Telegram"', '"Linvogram"')
-          da.write_text(dtext2, encoding="utf-8")
-          print(f"Patched DialogsActivity.java (changed={dtext2 != dtext})")
+          # 7. Replace ALL static/qualified getString(R.string.AppName / AppNameBeta) across org/telegram/ui/**
+          ui_root = pathlib.Path("TMessagesProj/src/main/java/org/telegram/ui")
+          appname_re = re.compile(r'(?:LocaleController\.)?getString\([^)]*R\.string\.AppName(?:Beta)?[^)]*\)')
+          ui_patched = 0
+          for jf in ui_root.rglob("*.java"):
+              jtxt = jf.read_text(encoding="utf-8")
+              jnew = appname_re.sub('"Linvogram"', jtxt)
+              if jf.name in ("DialogsActivity.java", "DialogStoriesCell.java", "MainTabsActivity.java", "ActionBar.java"):
+                  jnew = jnew.replace('"Telegram Beta"', '"Linvogram"').replace('"Telegram"', '"Linvogram"')
+              if jnew != jtxt:
+                  jf.write_text(jnew, encoding="utf-8")
+                  ui_patched += 1
+                  print(f"Rebranded AppName/literal in {jf.name}")
+          assert ui_patched >= 1, "Expected at least 1 UI file patched for AppName/AppNameBeta!"
+          print(f"Total UI files patched for AppName/AppNameBeta: {ui_patched}")
 
-          # 8. IntroActivity: Replace Welcome Screen logo AND force Page 1 title = "Linvogram"
+          # 7b. Hook DialogStoriesCell.java setTitle method definitions safely (no call-site paren risk)
+          for dsc in ui_root.rglob("DialogStoriesCell.java"):
+              dsct = dsc.read_text(encoding="utf-8")
+              dsc_hits = [0]
+              def dsc_def_repl(m):
+                  dsc_hits[0] += 1
+                  return m.group(1) + f"\n        {m.group(2)} = org.telegram.messenger.LinvogramRemote.rebrandCharSequence({m.group(2)});\n"
+              dsct2 = re.sub(
+                  rf'(public\s+(?:void|boolean)\s+setTitle\s*\({cs_param}[^)]*\)\s*\{{)',
+                  dsc_def_repl,
+                  dsct
+              )
+              if dsct2 != dsct:
+                  dsc.write_text(dsct2, encoding="utf-8")
+                  print(f"Patched DialogStoriesCell.java setTitle methods: {dsc_hits[0]}")
+
+          # 7c. Hook org.telegram.ui.Components.Text (canvas-drawn header/title text)
+          txt_cls = ui_root / "Components" / "Text.java"
+          if txt_cls.exists():
+              ttxt = txt_cls.read_text(encoding="utf-8")
+              t_count = [0]
+              def t_repl(m):
+                  t_count[0] += 1
+                  return m.group(1) + f"\n        {m.group(2)} = org.telegram.messenger.LinvogramRemote.rebrandCharSequence({m.group(2)});\n"
+              ttxt2 = re.sub(rf'(public\s+Text\s*\({cs_param}[^)]*\)\s*\{{)', t_repl, ttxt)
+              ttxt2 = re.sub(rf'(public\s+(?:Text|void)\s+setText\s*\({cs_param}[^)]*\)\s*\{{)', t_repl, ttxt2)
+              if ttxt2 != ttxt:
+                  txt_cls.write_text(ttxt2, encoding="utf-8")
+                  print(f"Patched Components/Text.java constructors/setText: {t_count[0]}")
+
+          # 8. IntroActivity: Show Linvogram logo ONLY on Slide 1 (crossfades into original animations on Slides 2-6!)
           ia = pathlib.Path("TMessagesProj/src/main/java/org/telegram/ui/IntroActivity.java")
           assert ia.exists(), "IntroActivity.java not found"
           itext = ia.read_text(encoding="utf-8")
+          m_tv_field = re.search(r'(private\s+TextureView\s+textureView\s*;)', itext)
+          assert m_tv_field is not None, "IntroActivity textureView field not found"
+          itext = itext[:m_tv_field.end()] + "\n    private android.widget.ImageView lgIntroLogo;" + itext[m_tv_field.end():]
+
           m_intro = re.search(r'(frameLayout2\.addView\(textureView\b[^;]*;)', itext)
           assert m_intro is not None, "IntroActivity textureView addView not found"
           intro_snippet = (
               m_intro.group(1) + "\n"
               "        textureView.setAlpha(0f);\n"
-              "        android.widget.ImageView lgIntroLogo = new android.widget.ImageView(frameLayout2.getContext());\n"
+              "        lgIntroLogo = new android.widget.ImageView(frameLayout2.getContext());\n"
               "        lgIntroLogo.setImageResource(org.telegram.messenger.R.drawable.linvogram_intro_logo);\n"
               "        lgIntroLogo.setScaleType(android.widget.ImageView.ScaleType.FIT_CENTER);\n"
               "        frameLayout2.addView(lgIntroLogo, LayoutHelper.createFrame(150, 150, android.view.Gravity.CENTER));\n"
           )
           itext = itext[:m_intro.start()] + intro_snippet + itext[m_intro.end():]
+
+          m_scroll = re.search(r'(public\s+void\s+onPageScrolled\s*\(\s*int\s+(\w+)\s*,\s*float\s+(\w+)\s*,\s*int\s+\w+\s*\)\s*\{)', itext)
+          assert m_scroll is not None, "IntroActivity onPageScrolled not found"
+          p_var, off_var = m_scroll.group(2), m_scroll.group(3)
+          scroll_inject = (
+              f"\n                if (lgIntroLogo != null && textureView != null) {{"
+              f" float lgA = ({p_var} == 0) ? Math.max(0f, 1f - {off_var} * 2.5f) : 0f;"
+              f" lgIntroLogo.setAlpha(lgA); textureView.setAlpha(1f - lgA); }}\n"
+          )
+          itext = itext[:m_scroll.end()] + scroll_inject + itext[m_scroll.end():]
 
           # Force every Page1Title / AppName reference in IntroActivity to "Linvogram"
           itext = re.sub(r'(?:LocaleController\.)?getString\([^)]*R\.string\.(?:Page1Title|AppName|AppNameBeta)[^)]*\)', '"Linvogram"', itext)
