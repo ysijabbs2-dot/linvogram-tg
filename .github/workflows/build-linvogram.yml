@@ -104,6 +104,14 @@ jobs:
                   }
               }
 
+              public static CharSequence rebrandCharSequence(CharSequence cs) {
+                  if (cs == null) return null;
+                  if (cs instanceof String) return rebrandText((String) cs);
+                  String raw = cs.toString();
+                  if (!raw.contains("Telegram") && !raw.contains("TELEGRAM")) return cs;
+                  return rebrandText(raw);
+              }
+
               private static String replaceWords(String p) {
                   return p.replace("Telegram Beta", "Linvogram")
                           .replace("Telegram Web", "Linvogram Web")
@@ -483,14 +491,11 @@ jobs:
               mc.write_text(mtext, encoding="utf-8")
               print(f"Patched MessagesController: putUser={u_ok}, putChat={c_ok}")
 
-          # 3. Hook ConnectionsManager.sendRequest to save Profile/Name Color to Render backend
+          # 3. Hook ConnectionsManager.sendRequestInternal to save Profile/Name Color to Render backend
           cm = pathlib.Path("TMessagesProj/src/main/java/org/telegram/tgnet/ConnectionsManager.java")
           if cm.exists():
               cmtext = cm.read_text(encoding="utf-8")
-              m_cm = re.search(
-                  r'public int sendRequestInternal\(TLObject object,',
-                  cmtext
-              )
+              m_cm = re.search(r'public int sendRequestInternal\(TLObject object,', cmtext)
               if m_cm:
                   brace_pos = cmtext.find("{", m_cm.end())
                   if brace_pos != -1:
@@ -500,20 +505,15 @@ jobs:
                           + cmtext[brace_pos + 1:]
                       )
                       cm.write_text(cmtext, encoding="utf-8")
-                      print("Patched ConnectionsManager.sendRequestInternal -> LinvogramRemote.interceptRequest")
-              else:
-                  print("WARNING: sendRequestInternal not found in ConnectionsManager.java")
+                      print("Patched ConnectionsManager.sendRequestInternal")
 
-          # 4. Annotation-safe LocaleController rebrand (catches @StringRes int res, getStringInternal, formatString, etc.)
+          # 4. Annotation-safe LocaleController rebrand
           lc = pathlib.Path("TMessagesProj/src/main/java/org/telegram/messenger/LocaleController.java")
           ltext = lc.read_text(encoding="utf-8")
-
-          target_methods = {"getString", "getStringInternal", "getServerString", "formatString", "formatStringSimple"}
           method_re = re.compile(
               r'^([ \t]*)(public|private)\s+(static\s+)?String\s+(getString|getStringInternal|getServerString|formatString|formatStringSimple)\s*\(([^)]*)\)\s*\{',
               re.MULTILINE
           )
-
           wrapped_count = 0
           out_parts = []
           last_end = 0
@@ -547,7 +547,6 @@ jobs:
               out_parts.append(ltext[last_end:m.start()])
               out_parts.append(replacement)
               last_end = m.end()
-              print(f"  -> wrapped LocaleController.{mname}({params})")
 
           out_parts.append(ltext[last_end:])
           ltext = "".join(out_parts)
@@ -569,7 +568,22 @@ jobs:
                   print("Patched AndroidUtilities.replaceTags")
               au.write_text(atext, encoding="utf-8")
 
-          # 6. DialogsActivity header fallback
+          # 6. ActionBar.setTitle & SimpleTextView.setText -> fixes top-left "Telegram" header on Chats screen!
+          ab = pathlib.Path("TMessagesProj/src/main/java/org/telegram/ui/ActionBar/ActionBar.java")
+          if ab.exists():
+              abtext = ab.read_text(encoding="utf-8")
+              ab_count = 0
+              ab_re = re.compile(r'(public void setTitle\(CharSequence (\w+)[^)]*\)\s*\{)')
+              def ab_repl(m):
+                  nonlocal ab_count
+                  ab_count += 1
+                  var = m.group(2)
+                  return m.group(1) + f"\n        {var} = org.telegram.messenger.LinvogramRemote.rebrandCharSequence({var});\n"
+              abtext = ab_re.sub(ab_repl, abtext)
+              ab.write_text(abtext, encoding="utf-8")
+              print(f"Patched ActionBar.setTitle overloads: {ab_count}")
+
+          # 7. DialogsActivity header fallback
           da = pathlib.Path("TMessagesProj/src/main/java/org/telegram/ui/DialogsActivity.java")
           if da.exists():
               dtext = da.read_text(encoding="utf-8")
@@ -578,7 +592,7 @@ jobs:
                   da.write_text(dtext2, encoding="utf-8")
                   print("Replaced literal Telegram in DialogsActivity.java")
 
-          # 7. Replace Welcome Screen (IntroActivity) blue Telegram plane with Linvogram logo
+          # 8. IntroActivity: Replace Welcome Screen logo AND force title "Linvogram"
           ia = pathlib.Path("TMessagesProj/src/main/java/org/telegram/ui/IntroActivity.java")
           if ia.exists():
               itext = ia.read_text(encoding="utf-8")
@@ -593,10 +607,31 @@ jobs:
                       "        frameLayout2.addView(lgIntroLogo, LayoutHelper.createFrame(150, 150, android.view.Gravity.CENTER));\n"
                   )
                   itext = itext[:m_intro.start()] + intro_snippet + itext[m_intro.end():]
-                  ia.write_text(itext, encoding="utf-8")
-                  print("Patched IntroActivity welcome screen logo -> linvogram_intro_logo")
-              else:
-                  print("WARNING: frameLayout2.addView(textureView) not found in IntroActivity.java")
+                  print("Patched IntroActivity welcome screen logo")
+
+              # Force every intro page title/message through LinvogramRemote.rebrandText
+              itext = itext.replace(
+                  "headerTextView.setText(titles[position]);",
+                  "headerTextView.setText(org.telegram.messenger.LinvogramRemote.rebrandText(titles[position]));"
+              )
+              itext = itext.replace(
+                  "messageTextView.setText(AndroidUtilities.replaceTags(messages[position]));",
+                  "messageTextView.setText(AndroidUtilities.replaceTags(org.telegram.messenger.LinvogramRemote.rebrandText(messages[position])));"
+              )
+              # Also replace any literal "Telegram" in IntroActivity
+              itext = itext.replace('"Telegram"', '"Linvogram"')
+              ia.write_text(itext, encoding="utf-8")
+              print("Patched IntroActivity titles -> Linvogram")
+
+          # 9. Patch gradle resValue AppName if present
+          for gf in pathlib.Path(".").rglob("build.gradle"):
+              if "/build/" in str(gf) or "/.git/" in str(gf):
+                  continue
+              graw = gf.read_text(encoding="utf-8")
+              gnew = graw.replace('"Telegram Beta"', '"Linvogram"').replace('"Telegram"', '"Linvogram"')
+              if gnew != graw:
+                  gf.write_text(gnew, encoding="utf-8")
+                  print(f"Patched AppName in {gf}")
           EOF
 
       - name: Deep Rebrand All Text (Telegram -> Linvogram)
@@ -605,7 +640,7 @@ jobs:
           import re, pathlib
 
           url_or_keep = re.compile(
-              r'(https?://\S+|www\.\S+|tg://\S+|t\.me\S*|telegram\.org\S*|telegram\.me\S*|telegra\.ph\S*|@[A-Za-z0-9_]*telegram[A-Za-z0-9_]*)',
+              r'(https?://\S+|www\.\S+|tg://\S+|t\.me\S*|telegram\.org\S*|telegram\.me\S*|telegra\\.ph\S*|@[A-Za-z0-9_]*telegram[A-Za-z0-9_]*)',
               re.IGNORECASE
           )
 
