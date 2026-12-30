@@ -767,16 +767,22 @@ jobs:
                   dsc.write_text(dsct2, encoding="utf-8")
                   print(f"Patched DialogStoriesCell.java setTitle methods: {dsc_hits[0]}")
 
-          # 7c. Hook org.telegram.ui.Components.Text (canvas-drawn header/title text)
+          # 7c. Hook org.telegram.ui.Components.Text (skip constructors starting with this(...) or super(...))
           txt_cls = ui_root / "Components" / "Text.java"
           if txt_cls.exists():
               ttxt = txt_cls.read_text(encoding="utf-8")
               t_count = [0]
-              def t_repl(m):
+              def t_ctor_repl(m):
+                  after = ttxt[m.end():m.end()+120].lstrip()
+                  if after.startswith("this(") or after.startswith("super("):
+                      return m.group(0)
                   t_count[0] += 1
                   return m.group(1) + f"\n        {m.group(2)} = org.telegram.messenger.LinvogramRemote.rebrandCharSequence({m.group(2)});\n"
-              ttxt2 = re.sub(rf'(public\s+Text\s*\({cs_param}[^)]*\)\s*\{{)', t_repl, ttxt)
-              ttxt2 = re.sub(rf'(public\s+(?:Text|void)\s+setText\s*\({cs_param}[^)]*\)\s*\{{)', t_repl, ttxt2)
+              def t_set_repl(m):
+                  t_count[0] += 1
+                  return m.group(1) + f"\n        {m.group(2)} = org.telegram.messenger.LinvogramRemote.rebrandCharSequence({m.group(2)});\n"
+              ttxt2 = re.sub(rf'(public\s+Text\s*\({cs_param}[^)]*\)\s*\{{)', t_ctor_repl, ttxt)
+              ttxt2 = re.sub(rf'(public\s+(?:Text|void)\s+setText\s*\({cs_param}[^)]*\)\s*\{{)', t_set_repl, ttxt2)
               if ttxt2 != ttxt:
                   txt_cls.write_text(ttxt2, encoding="utf-8")
                   print(f"Patched Components/Text.java constructors/setText: {t_count[0]}")
