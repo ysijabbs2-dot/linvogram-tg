@@ -81,7 +81,7 @@ jobs:
               private static volatile boolean loadedFromPrefs = false;
 
               private static final Pattern KEEP_PATTERN = Pattern.compile(
-                  "(https?://\\S+|www\\.\\S+|tg://\\S+|t\\.me\\S*|telegram\\.org\\S*|telegram\\.me\\S*|telegra\\.ph\\S*|@[A-Za-z0-9_]*telegram[A-Za-z0-9_]*)",
+                  "(https?://\\S+|www\\.\\S+|tg://\\S+|t\\.me\\S*|telegram\\.org\\S*|telegram\\.me\\S*|telegra\.ph\\S*|@[A-Za-z0-9_]*telegram[A-Za-z0-9_]*)",
                   Pattern.CASE_INSENSITIVE
               );
 
@@ -572,16 +572,15 @@ jobs:
           ab = pathlib.Path("TMessagesProj/src/main/java/org/telegram/ui/ActionBar/ActionBar.java")
           if ab.exists():
               abtext = ab.read_text(encoding="utf-8")
-              ab_count = 0
+              ab_count = [0]
               ab_re = re.compile(r'(public void setTitle\(CharSequence (\w+)[^)]*\)\s*\{)')
               def ab_repl(m):
-                  nonlocal ab_count
-                  ab_count += 1
+                  ab_count[0] += 1
                   var = m.group(2)
                   return m.group(1) + f"\n        {var} = org.telegram.messenger.LinvogramRemote.rebrandCharSequence({var});\n"
               abtext = ab_re.sub(ab_repl, abtext)
               ab.write_text(abtext, encoding="utf-8")
-              print(f"Patched ActionBar.setTitle overloads: {ab_count}")
+              print(f"Patched ActionBar.setTitle overloads: {ab_count[0]}")
 
           # 7. DialogsActivity header fallback
           da = pathlib.Path("TMessagesProj/src/main/java/org/telegram/ui/DialogsActivity.java")
@@ -640,7 +639,7 @@ jobs:
           import re, pathlib
 
           url_or_keep = re.compile(
-              r'(https?://\S+|www\.\S+|tg://\S+|t\.me\S*|telegram\.org\S*|telegram\.me\S*|telegra\\.ph\S*|@[A-Za-z0-9_]*telegram[A-Za-z0-9_]*)',
+              r'(https?://\S+|www\.\S+|tg://\S+|t\.me\S*|telegram\.org\S*|telegram\.me\S*|telegra\.ph\S*|@[A-Za-z0-9_]*telegram[A-Za-z0-9_]*)',
               re.IGNORECASE
           )
 
