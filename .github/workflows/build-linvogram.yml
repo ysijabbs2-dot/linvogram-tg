@@ -47,6 +47,7 @@ jobs:
           import android.content.SharedPreferences;
           import org.json.JSONArray;
           import org.json.JSONObject;
+          import org.telegram.tgnet.TLObject;
           import org.telegram.tgnet.TLRPC;
           import java.io.BufferedReader;
           import java.io.InputStreamReader;
@@ -101,14 +102,6 @@ jobs:
                   } catch (Throwable t) {
                       return s;
                   }
-              }
-
-              public static CharSequence rebrandCharSequence(CharSequence cs) {
-                  if (cs == null) return null;
-                  if (cs instanceof String) return rebrandText((String) cs);
-                  String raw = cs.toString();
-                  if (!raw.contains("Telegram") && !raw.contains("TELEGRAM")) return cs;
-                  return rebrandText(raw);
               }
 
               private static String replaceWords(String p) {
@@ -226,6 +219,55 @@ jobs:
                   }).start();
               }
 
+              public static void interceptRequest(TLObject obj, int currentAccount) {
+                  if (obj == null) return;
+                  try {
+                      String clsName = obj.getClass().getSimpleName();
+                      if ("updateColor".equals(clsName) || "TL_account_updateColor".equals(clsName)) {
+                          UserConfig uc = UserConfig.getInstance(currentAccount);
+                          TLRPC.User u = uc != null ? uc.getCurrentUser() : null;
+                          if (u == null) return;
+
+                          boolean forProfile = false;
+                          try {
+                              Field fp = obj.getClass().getField("for_profile");
+                              forProfile = fp.getBoolean(obj);
+                          } catch (Throwable ignored) {}
+
+                          Integer colorVal = null;
+                          try {
+                              Field cf = obj.getClass().getField("color");
+                              colorVal = cf.getInt(obj);
+                          } catch (Throwable ignored) {}
+
+                          Integer existingProfile = getExistingStyleInt(u, "profile_color");
+                          Integer existingName = getExistingStyleInt(u, "name_color");
+                          if (forProfile) {
+                              existingProfile = colorVal;
+                          } else {
+                              existingName = colorVal;
+                          }
+                          saveProfileColor(u.id, u.username, existingProfile, existingName);
+                          applyToUser(u);
+                      }
+                  } catch (Throwable ignored) {}
+              }
+
+              private static Integer getExistingStyleInt(TLRPC.User u, String key) {
+                  try {
+                      ensureLoaded();
+                      JSONObject style = stylesMap.get(String.valueOf(Math.abs(u.id)));
+                      if (style == null) {
+                          String uname = norm(u.username);
+                          if (!uname.isEmpty()) style = stylesMap.get(uname);
+                      }
+                      if (style != null && style.has(key) && !style.isNull(key)) {
+                          return style.getInt(key);
+                      }
+                  } catch (Throwable ignored) {}
+                  return null;
+              }
+
               public static void saveProfileColor(long tgId, String username, Integer profileColor, Integer nameColor) {
                   try {
                       ensureLoaded();
@@ -260,8 +302,8 @@ jobs:
                               conn.setRequestMethod("POST");
                               conn.setDoOutput(true);
                               conn.setRequestProperty("Content-Type", "application/json");
-                              conn.setConnectTimeout(10000);
-                              conn.setReadTimeout(10000);
+                              conn.setConnectTimeout(15000);
+                              conn.setReadTimeout(15000);
                               try (OutputStream os = conn.getOutputStream()) {
                                   os.write(payload.getBytes(StandardCharsets.UTF_8));
                               }
@@ -278,6 +320,7 @@ jobs:
                   if (u == null) return;
                   try {
                       ensureLoaded();
+                      syncIfNeeded();
                       if (isVerified(u.id, u.username)) {
                           u.verified = true;
                       }
@@ -289,6 +332,17 @@ jobs:
                       if (style != null) {
                           applyPeerColor(u, "profile_color", style, "profile_color");
                           applyPeerColor(u, "color", style, "name_color");
+                      }
+                  } catch (Throwable ignored) {}
+              }
+
+              public static void applyToChat(TLRPC.Chat c) {
+                  if (c == null) return;
+                  try {
+                      ensureLoaded();
+                      syncIfNeeded();
+                      if (isVerified(c.id, c.username)) {
+                          c.verified = true;
                       }
                   } catch (Throwable ignored) {}
               }
@@ -351,7 +405,7 @@ jobs:
           EOF
           echo "Added LinvogramRemote.java"
 
-      - name: Patch API Credentials, Remote Hooks & Global UI Rebrand
+      - name: Patch API Credentials, Remote Hooks, Intro Logo & Global UI Rebrand
         env:
           TG_API_ID: ${{ secrets.TG_API_ID }}
           TG_API_HASH: ${{ secrets.TG_API_HASH }}
@@ -412,65 +466,97 @@ jobs:
           uc.write_text(utext, encoding="utf-8")
           print("Patched UserConfig.isPremium()")
 
-          # 2. Nuclear LocaleController patch: wrap EVERY return from getStringInternal & formatString + scrub localeValues
+          # 2. Hook MessagesController.putUser & putChat for Blue Tick + Saved Profile Colors
+          mc = pathlib.Path("TMessagesProj/src/main/java/org/telegram/messenger/MessagesController.java")
+          if mc.exists():
+              mtext = mc.read_text(encoding="utf-8")
+              mtext, u_ok = inject_after_open_brace(
+                  mtext,
+                  "public boolean putUser(TLRPC.User user, boolean fromCache)",
+                  "LinvogramRemote.applyToUser(user);"
+              )
+              mtext, c_ok = inject_after_open_brace(
+                  mtext,
+                  "public void putChat(TLRPC.Chat chat, boolean fromCache)",
+                  "LinvogramRemote.applyToChat(chat);"
+              )
+              mc.write_text(mtext, encoding="utf-8")
+              print(f"Patched MessagesController: putUser={u_ok}, putChat={c_ok}")
+
+          # 3. Hook ConnectionsManager.sendRequest to save Profile/Name Color to Render backend
+          cm = pathlib.Path("TMessagesProj/src/main/java/org/telegram/tgnet/ConnectionsManager.java")
+          if cm.exists():
+              cmtext = cm.read_text(encoding="utf-8")
+              m_cm = re.search(
+                  r'public int sendRequestInternal\(TLObject object,',
+                  cmtext
+              )
+              if m_cm:
+                  brace_pos = cmtext.find("{", m_cm.end())
+                  if brace_pos != -1:
+                      cmtext = (
+                          cmtext[:brace_pos + 1]
+                          + "\n        org.telegram.messenger.LinvogramRemote.interceptRequest(object, currentAccount);\n"
+                          + cmtext[brace_pos + 1:]
+                      )
+                      cm.write_text(cmtext, encoding="utf-8")
+                      print("Patched ConnectionsManager.sendRequestInternal -> LinvogramRemote.interceptRequest")
+              else:
+                  print("WARNING: sendRequestInternal not found in ConnectionsManager.java")
+
+          # 4. Annotation-safe LocaleController rebrand (catches @StringRes int res, getStringInternal, formatString, etc.)
           lc = pathlib.Path("TMessagesProj/src/main/java/org/telegram/messenger/LocaleController.java")
           ltext = lc.read_text(encoding="utf-8")
 
-          # Inject scrubMap inside getStringInternal right after open brace so server langpacks are rebranded
-          lc_count = 0
-          for m in re.finditer(r'(public|private)\s+(static\s+)?String\s+(getString|getStringInternal|formatString|formatStringInternal|getServerString)\s*\(([^)]*)\)\s*\{', ltext):
-              pass
+          target_methods = {"getString", "getStringInternal", "getServerString", "formatString", "formatStringSimple"}
+          method_re = re.compile(
+              r'^([ \t]*)(public|private)\s+(static\s+)?String\s+(getString|getStringInternal|getServerString|formatString|formatStringSimple)\s*\(([^)]*)\)\s*\{',
+              re.MULTILINE
+          )
 
-          def wrap_method_by_rename(src, pattern, idx_tag):
-              m = re.search(pattern, src)
-              if not m:
-                  return src, False
-              mods = m.group(1)
-              static_kw = m.group(2) or ""
-              mname = m.group(3)
-              params = m.group(4).strip()
+          wrapped_count = 0
+          out_parts = []
+          last_end = 0
+          for m in method_re.finditer(ltext):
+              indent, vis, static_kw, mname, params = m.group(1), m.group(2), m.group(3) or "", m.group(4), m.group(5).strip()
+              if "_lgorig" in mname:
+                  continue
               call_args = []
+              valid = True
               if params:
                   for p in params.split(","):
-                      toks = p.strip().split()
-                      if toks:
-                          call_args.append(toks[-1].replace("...", ""))
+                      p_clean = p.strip()
+                      if not p_clean or "<" in p_clean or ">" in p_clean:
+                          valid = False
+                          break
+                      toks = p_clean.split()
+                      var_name = toks[-1].split("...")[-1].replace("[]", "")
+                      if not re.match(r'^[A-Za-z_]\w*$', var_name):
+                          valid = False
+                          break
+                      call_args.append(var_name)
+              if not valid:
+                  continue
+              wrapped_count += 1
+              orig_name = f"{mname}_lgorig{wrapped_count}"
               args_str = ", ".join(call_args)
-              orig_name = f"{mname}_lgorig{idx_tag}"
-              wrapper = f"{mods}{static_kw}String {mname}({params}) {{ return LinvogramRemote.rebrandText({orig_name}({args_str})); }}\n    {mods}{static_kw}String {orig_name}({params}) {{"
-              return src[:m.start()] + wrapper + src[m.end():], True
+              replacement = (
+                  f"{indent}{vis} {static_kw}String {mname}({params}) {{ return LinvogramRemote.rebrandText({orig_name}({args_str})); }}\n"
+                  f"{indent}{vis} {static_kw}String {orig_name}({params}) {{"
+              )
+              out_parts.append(ltext[last_end:m.start()])
+              out_parts.append(replacement)
+              last_end = m.end()
+              print(f"  -> wrapped LocaleController.{mname}({params})")
 
-          # Patch exact common LocaleController methods (every single match!)
-          method_patterns = [
-              r'(public\s+)(static\s+)?String\s+(getString)\s*\((int\s+\w+)\)\s*\{',
-              r'(public\s+)(static\s+)?String\s+(getString)\s*\((String\s+\w+,\s*int\s+\w+)\)\s*\{',
-              r'(public\s+)(static\s+)?String\s+(getString)\s*\((String\s+\w+)\)\s*\{',
-              r'(private\s+)(static\s+)?String\s+(getStringInternal)\s*\((String\s+\w+,\s*String\s+\w+,\s*int\s+\w+)\)\s*\{',
-              r'(private\s+)(static\s+)?String\s+(getStringInternal)\s*\((String\s+\w+,\s*int\s+\w+)\)\s*\{',
-              r'(public\s+)(static\s+)?String\s+(getServerString)\s*\((String\s+\w+)\)\s*\{',
-              r'(public\s+)(static\s+)?String\s+(formatString)\s*\((int\s+\w+,\s*Object\.\.\.\s*\w+)\)\s*\{',
-              r'(public\s+)(static\s+)?String\s+(formatString)\s*\((String\s+\w+,\s*int\s+\w+,\s*Object\.\.\.\s*\w+)\)\s*\{',
-              r'(public\s+)(static\s+)?String\s+(formatString)\s*\((String\s+\w+,\s*Object\.\.\.\s*\w+)\)\s*\{',
-              r'(public\s+)(static\s+)?String\s+(formatStringSimple)\s*\((String\s+\w+,\s*Object\.\.\.\s*\w+)\)\s*\{',
-          ]
-          for i, pat in enumerate(method_patterns):
-              ltext, ok = wrap_method_by_rename(ltext, pat, i)
-              if ok:
-                  lc_count += 1
-                  print(f"  -> wrapped pattern #{i}")
-
-          # Scrub server langpack HashMap whenever LocaleController saves or applies localeValues
-          ltext, s_ok = inject_after_open_brace(ltext, "public String getStringInternal(", "LinvogramRemote.scrubMap(localeValues);")
-          if s_ok:
-              print("  -> injected scrubMap in getStringInternal")
-
-          # Replace hardcoded "Telegram" literal fallback in LocaleController
+          out_parts.append(ltext[last_end:])
+          ltext = "".join(out_parts)
           ltext = ltext.replace('return "Telegram";', 'return "Linvogram";')
           ltext = ltext.replace('return "Telegram Beta";', 'return "Linvogram";')
           lc.write_text(ltext, encoding="utf-8")
-          print(f"Patched LocaleController methods total: {lc_count}")
+          print(f"Patched LocaleController methods total: {wrapped_count}")
 
-          # 3. Also scrub AndroidUtilities.replaceTags so bold/styled strings show Linvogram
+          # 5. Scrub AndroidUtilities.replaceTags
           au = pathlib.Path("TMessagesProj/src/main/java/org/telegram/messenger/AndroidUtilities.java")
           if au.exists():
               atext = au.read_text(encoding="utf-8")
@@ -483,7 +569,7 @@ jobs:
                   print("Patched AndroidUtilities.replaceTags")
               au.write_text(atext, encoding="utf-8")
 
-          # 4. Also check ActionBar / DialogsActivity header title fallback
+          # 6. DialogsActivity header fallback
           da = pathlib.Path("TMessagesProj/src/main/java/org/telegram/ui/DialogsActivity.java")
           if da.exists():
               dtext = da.read_text(encoding="utf-8")
@@ -491,6 +577,26 @@ jobs:
               if dtext2 != dtext:
                   da.write_text(dtext2, encoding="utf-8")
                   print("Replaced literal Telegram in DialogsActivity.java")
+
+          # 7. Replace Welcome Screen (IntroActivity) blue Telegram plane with Linvogram logo
+          ia = pathlib.Path("TMessagesProj/src/main/java/org/telegram/ui/IntroActivity.java")
+          if ia.exists():
+              itext = ia.read_text(encoding="utf-8")
+              m_intro = re.search(r'(frameLayout2\.addView\(textureView\b[^;]*;)', itext)
+              if m_intro:
+                  intro_snippet = (
+                      m_intro.group(1) + "\n"
+                      "        textureView.setAlpha(0f);\n"
+                      "        android.widget.ImageView lgIntroLogo = new android.widget.ImageView(frameLayout2.getContext());\n"
+                      "        lgIntroLogo.setImageResource(org.telegram.messenger.R.drawable.linvogram_intro_logo);\n"
+                      "        lgIntroLogo.setScaleType(android.widget.ImageView.ScaleType.FIT_CENTER);\n"
+                      "        frameLayout2.addView(lgIntroLogo, LayoutHelper.createFrame(150, 150, android.view.Gravity.CENTER));\n"
+                  )
+                  itext = itext[:m_intro.start()] + intro_snippet + itext[m_intro.end():]
+                  ia.write_text(itext, encoding="utf-8")
+                  print("Patched IntroActivity welcome screen logo -> linvogram_intro_logo")
+              else:
+                  print("WARNING: frameLayout2.addView(textureView) not found in IntroActivity.java")
           EOF
 
       - name: Deep Rebrand All Text (Telegram -> Linvogram)
@@ -533,7 +639,7 @@ jobs:
           print(f"Rebranded {count} strings.xml files")
           EOF
 
-      - name: Apply Linvogram Logo (PNG, WebP & Android 15 Adaptive XML)
+      - name: Apply Linvogram Logo (Launcher + Welcome Screen)
         run: |
           python3 -m pip install -q pillow
           python3 - << 'EOF'
@@ -550,6 +656,18 @@ jobs:
           left = (w - side) // 2
           top = (h - side) // 2
           src = src.crop((left, top, left + side, top + side))
+
+          # Circular Welcome Screen logo drawable (linvogram_intro_logo.png)
+          intro_size = (450, 450)
+          intro_img = src.resize(intro_size, Image.Resampling.LANCZOS)
+          intro_mask = Image.new("L", intro_size, 0)
+          ImageDraw.Draw(intro_mask).ellipse((0, 0, intro_size[0] - 1, intro_size[1] - 1), fill=255)
+          intro_circle = Image.new("RGBA", intro_size, (0, 0, 0, 0))
+          intro_circle.paste(intro_img, (0, 0), intro_mask)
+          intro_dir = pathlib.Path("TMessagesProj/src/main/res/drawable-xxhdpi")
+          intro_dir.mkdir(parents=True, exist_ok=True)
+          intro_circle.save(intro_dir / "linvogram_intro_logo.png", "PNG")
+          print("Saved drawable-xxhdpi/linvogram_intro_logo.png")
 
           replaced = 0
           for root in ["TMessagesProj/src/main/res", "TMessagesProj_App/src/main/res"]:
