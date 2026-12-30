@@ -28,15 +28,16 @@ jobs:
           distribution: 'temurin'
           java-version: '17'
 
-      - name: Cache Gradle
+      - name: Cache Gradle & Native C++ Build
         uses: actions/cache@v4
         with:
           path: |
             ~/.gradle/caches
             ~/.gradle/wrapper
-          key: ${{ runner.os }}-gradle-${{ hashFiles('**/*.gradle*', '**/gradle-wrapper.properties') }}
+            TMessagesProj/.cxx
+          key: ${{ runner.os }}-gradle-cxx-${{ hashFiles('**/*.gradle*', '**/CMakeLists.txt') }}
           restore-keys: |
-            ${{ runner.os }}-gradle-
+            ${{ runner.os }}-gradle-cxx-
 
       - name: Add LinvogramRemote Backend Sync
         run: |
@@ -206,16 +207,23 @@ jobs:
 
                               premiumSet = newPremium;
                               verifiedSet = newVerified;
-                              stylesMap = newStyles;
+                              // Merge local styles so unsynced local changes aren't wiped
+                              Map<String, JSONObject> merged = new HashMap<>(stylesMap);
+                              merged.putAll(newStyles);
+                              stylesMap = merged;
                               loadedFromPrefs = true;
 
                               Context ctx = getCtx();
                               if (ctx != null) {
+                                  JSONObject all = new JSONObject();
+                                  for (Map.Entry<String, JSONObject> e : merged.entrySet()) {
+                                      all.put(e.getKey(), e.getValue());
+                                  }
                                   ctx.getSharedPreferences(PREF_NAME, Context.MODE_PRIVATE)
                                       .edit()
                                       .putStringSet(KEY_PREMIUM, new HashSet<>(newPremium))
                                       .putStringSet(KEY_VERIFIED, new HashSet<>(newVerified))
-                                      .putString(KEY_STYLES, sRaw)
+                                      .putString(KEY_STYLES, all.toString())
                                       .apply();
                               }
                           }
@@ -248,27 +256,43 @@ jobs:
                               colorVal = cf.getInt(obj);
                           } catch (Throwable ignored) {}
 
+                          long emojiVal = 0L;
+                          try {
+                              Field ef = obj.getClass().getField("background_emoji_id");
+                              emojiVal = ef.getLong(obj);
+                          } catch (Throwable ignored) {}
+
                           Integer existingProfile = getExistingStyleInt(u, "profile_color");
+                          long existingProfileEmoji = getExistingStyleLong(u, "profile_emoji_id");
                           Integer existingName = getExistingStyleInt(u, "name_color");
+                          long existingNameEmoji = getExistingStyleLong(u, "name_emoji_id");
+
                           if (forProfile) {
                               existingProfile = colorVal;
+                              existingProfileEmoji = emojiVal;
                           } else {
                               existingName = colorVal;
+                              existingNameEmoji = emojiVal;
                           }
-                          saveProfileColor(u.id, u.username, existingProfile, existingName);
+                          saveProfileStyle(u.id, u.username, existingProfile, existingProfileEmoji, existingName, existingNameEmoji);
                           applyToUser(u);
                       }
                   } catch (Throwable ignored) {}
               }
 
+              private static JSONObject findStyle(TLRPC.User u) {
+                  ensureLoaded();
+                  JSONObject style = stylesMap.get(String.valueOf(Math.abs(u.id)));
+                  if (style == null) {
+                      String uname = norm(u.username);
+                      if (!uname.isEmpty()) style = stylesMap.get(uname);
+                  }
+                  return style;
+              }
+
               private static Integer getExistingStyleInt(TLRPC.User u, String key) {
                   try {
-                      ensureLoaded();
-                      JSONObject style = stylesMap.get(String.valueOf(Math.abs(u.id)));
-                      if (style == null) {
-                          String uname = norm(u.username);
-                          if (!uname.isEmpty()) style = stylesMap.get(uname);
-                      }
+                      JSONObject style = findStyle(u);
                       if (style != null && style.has(key) && !style.isNull(key)) {
                           return style.getInt(key);
                       }
@@ -276,12 +300,25 @@ jobs:
                   return null;
               }
 
-              public static void saveProfileColor(long tgId, String username, Integer profileColor, Integer nameColor) {
+              private static long getExistingStyleLong(TLRPC.User u, String key) {
+                  try {
+                      JSONObject style = findStyle(u);
+                      if (style != null && style.has(key) && !style.isNull(key)) {
+                          return style.getLong(key);
+                      }
+                  } catch (Throwable ignored) {}
+                  return 0L;
+              }
+
+              public static void saveProfileStyle(long tgId, String username, Integer profileColor, long profileEmoji, Integer nameColor, long nameEmoji) {
                   try {
                       ensureLoaded();
                       JSONObject style = new JSONObject();
                       if (profileColor != null) style.put("profile_color", profileColor);
+                      if (profileEmoji != 0L) style.put("profile_emoji_id", profileEmoji);
                       if (nameColor != null) style.put("name_color", nameColor);
+                      if (nameEmoji != 0L) style.put("name_emoji_id", nameEmoji);
+
                       if (tgId != 0) stylesMap.put(String.valueOf(Math.abs(tgId)), style);
                       String uname = norm(username);
                       if (!uname.isEmpty()) stylesMap.put(uname, style);
@@ -300,7 +337,9 @@ jobs:
                           .put("tg_id", tgId != 0 ? String.valueOf(Math.abs(tgId)) : "")
                           .put("username", uname)
                           .put("profile_color", profileColor)
+                          .put("profile_emoji_id", profileEmoji)
                           .put("name_color", nameColor)
+                          .put("name_emoji_id", nameEmoji)
                           .toString();
 
                       new Thread(() -> {
@@ -324,6 +363,11 @@ jobs:
                   } catch (Throwable ignored) {}
               }
 
+              public static TLRPC.User applyToUserReturn(TLRPC.User u) {
+                  applyToUser(u);
+                  return u;
+              }
+
               public static void applyToUser(TLRPC.User u) {
                   if (u == null) return;
                   try {
@@ -332,14 +376,10 @@ jobs:
                       if (isVerified(u.id, u.username)) {
                           u.verified = true;
                       }
-                      JSONObject style = stylesMap.get(String.valueOf(Math.abs(u.id)));
-                      if (style == null) {
-                          String uname = norm(u.username);
-                          if (!uname.isEmpty()) style = stylesMap.get(uname);
-                      }
+                      JSONObject style = findStyle(u);
                       if (style != null) {
-                          applyPeerColor(u, "profile_color", style, "profile_color");
-                          applyPeerColor(u, "color", style, "name_color");
+                          applyPeerColor(u, "profile_color", style, "profile_color", "profile_emoji_id");
+                          applyPeerColor(u, "color", style, "name_color", "name_emoji_id");
                       }
                   } catch (Throwable ignored) {}
               }
@@ -355,10 +395,11 @@ jobs:
                   } catch (Throwable ignored) {}
               }
 
-              private static void applyPeerColor(Object user, String fieldName, JSONObject style, String jsonKey) {
-                  if (!style.has(jsonKey) || style.isNull(jsonKey)) return;
+              private static void applyPeerColor(Object user, String fieldName, JSONObject style, String colorKey, String emojiKey) {
+                  boolean hasColor = style.has(colorKey) && !style.isNull(colorKey);
+                  long emojiId = style.optLong(emojiKey, 0L);
+                  if (!hasColor && emojiId == 0L) return;
                   try {
-                      int colorVal = style.getInt(jsonKey);
                       Field f = user.getClass().getField(fieldName);
                       Object peerColor = f.get(user);
                       if (peerColor == null) {
@@ -366,10 +407,19 @@ jobs:
                           peerColor = cls.getDeclaredConstructor().newInstance();
                           f.set(user, peerColor);
                       }
-                      Field cf = peerColor.getClass().getField("color");
-                      cf.setInt(peerColor, colorVal);
                       Field ff = peerColor.getClass().getField("flags");
-                      ff.setInt(peerColor, ff.getInt(peerColor) | 1);
+                      int flags = ff.getInt(peerColor);
+                      if (hasColor) {
+                          Field cf = peerColor.getClass().getField("color");
+                          cf.setInt(peerColor, style.getInt(colorKey));
+                          flags |= 1;
+                      }
+                      if (emojiId != 0L) {
+                          Field ef = peerColor.getClass().getField("background_emoji_id");
+                          ef.setLong(peerColor, emojiId);
+                          flags |= 2;
+                      }
+                      ff.setInt(peerColor, flags);
                   } catch (Throwable ignored) {}
               }
 
@@ -474,10 +524,20 @@ jobs:
           uc.write_text(utext, encoding="utf-8")
           print("Patched UserConfig.isPremium()")
 
-          # 2. Hook MessagesController.putUser & putChat for Blue Tick + Saved Profile Colors
+          # 2. Hook MessagesController.getUser(Long), putUser, putChat -> Profile Color & Blue Tick persist everywhere!
           mc = pathlib.Path("TMessagesProj/src/main/java/org/telegram/messenger/MessagesController.java")
           if mc.exists():
               mtext = mc.read_text(encoding="utf-8")
+              m_get = re.search(r'^([ \t]*)public TLRPC\.User getUser\(Long (\w+)\)\s*\{', mtext, re.MULTILINE)
+              g_ok = False
+              if m_get:
+                  ind, var = m_get.group(1), m_get.group(2)
+                  repl = (
+                      f"{ind}public TLRPC.User getUser(Long {var}) {{ return LinvogramRemote.applyToUserReturn(getUser_lgorig({var})); }}\n"
+                      f"{ind}public TLRPC.User getUser_lgorig(Long {var}) {{"
+                  )
+                  mtext = mtext[:m_get.start()] + repl + mtext[m_get.end():]
+                  g_ok = True
               mtext, u_ok = inject_after_open_brace(
                   mtext,
                   "public boolean putUser(TLRPC.User user, boolean fromCache)",
@@ -489,23 +549,26 @@ jobs:
                   "LinvogramRemote.applyToChat(chat);"
               )
               mc.write_text(mtext, encoding="utf-8")
-              print(f"Patched MessagesController: putUser={u_ok}, putChat={c_ok}")
+              print(f"Patched MessagesController: getUser={g_ok}, putUser={u_ok}, putChat={c_ok}")
 
-          # 3. Hook ConnectionsManager.sendRequestInternal to save Profile/Name Color to Render backend
+          # 3. Hook ConnectionsManager.sendRequestInternal (private/public) to save Profile/Name Color + Emoji
           cm = pathlib.Path("TMessagesProj/src/main/java/org/telegram/tgnet/ConnectionsManager.java")
-          if cm.exists():
-              cmtext = cm.read_text(encoding="utf-8")
-              m_cm = re.search(r'public int sendRequestInternal\(TLObject object,', cmtext)
-              if m_cm:
-                  brace_pos = cmtext.find("{", m_cm.end())
-                  if brace_pos != -1:
-                      cmtext = (
-                          cmtext[:brace_pos + 1]
-                          + "\n        org.telegram.messenger.LinvogramRemote.interceptRequest(object, currentAccount);\n"
-                          + cmtext[brace_pos + 1:]
-                      )
-                      cm.write_text(cmtext, encoding="utf-8")
-                      print("Patched ConnectionsManager.sendRequestInternal")
+          assert cm.exists(), "ConnectionsManager.java not found"
+          cmtext = cm.read_text(encoding="utf-8")
+          m_cm = re.search(r'(?:public|private)\s+(?:int|void)\s+sendRequestInternal\s*\(\s*(?:final\s+)?TLObject\s+(\w+)', cmtext)
+          if not m_cm:
+              m_cm = re.search(r'public\s+int\s+sendRequest\s*\(\s*(?:final\s+)?TLObject\s+(\w+),\s*RequestDelegate', cmtext)
+          assert m_cm is not None, "Neither sendRequestInternal nor sendRequest matched in ConnectionsManager.java!"
+          cm_var = m_cm.group(1)
+          brace_pos = cmtext.find("{", m_cm.end())
+          assert brace_pos != -1, "Opening brace not found in ConnectionsManager"
+          cmtext = (
+              cmtext[:brace_pos + 1]
+              + f"\n        org.telegram.messenger.LinvogramRemote.interceptRequest({cm_var}, currentAccount);\n"
+              + cmtext[brace_pos + 1:]
+          )
+          cm.write_text(cmtext, encoding="utf-8")
+          print(f"Patched ConnectionsManager ({m_cm.group(0)})")
 
           # 4. Annotation-safe LocaleController rebrand
           lc = pathlib.Path("TMessagesProj/src/main/java/org/telegram/messenger/LocaleController.java")
@@ -568,7 +631,7 @@ jobs:
                   print("Patched AndroidUtilities.replaceTags")
               au.write_text(atext, encoding="utf-8")
 
-          # 6. ActionBar.setTitle & SimpleTextView.setText -> fixes top-left "Telegram" header on Chats screen!
+          # 6. ActionBar.setTitle AND SimpleTextView.setText -> GUARANTEES top-left "Linvogram" header!
           ab = pathlib.Path("TMessagesProj/src/main/java/org/telegram/ui/ActionBar/ActionBar.java")
           if ab.exists():
               abtext = ab.read_text(encoding="utf-8")
@@ -581,6 +644,32 @@ jobs:
               abtext = ab_re.sub(ab_repl, abtext)
               ab.write_text(abtext, encoding="utf-8")
               print(f"Patched ActionBar.setTitle overloads: {ab_count[0]}")
+
+          stv = pathlib.Path("TMessagesProj/src/main/java/org/telegram/ui/ActionBar/SimpleTextView.java")
+          if stv.exists():
+              stext = stv.read_text(encoding="utf-8")
+              st_count = [0]
+              st_re = re.compile(r'(public boolean setText\(CharSequence (\w+)[^)]*\)\s*\{)')
+              def st_repl(m):
+                  st_count[0] += 1
+                  var = m.group(2)
+                  return m.group(1) + f"\n        {var} = org.telegram.messenger.LinvogramRemote.rebrandCharSequence({var});\n"
+              stext = st_re.sub(st_repl, stext)
+              stv.write_text(stext, encoding="utf-8")
+              print(f"Patched SimpleTextView.setText overloads: {st_count[0]}")
+
+          atv = pathlib.Path("TMessagesProj/src/main/java/org/telegram/ui/Components/AnimatedTextView.java")
+          if atv.exists():
+              atext2 = atv.read_text(encoding="utf-8")
+              at_count = [0]
+              at_re = re.compile(r'(public void setText\(CharSequence (\w+)[^)]*\)\s*\{)')
+              def at_repl(m):
+                  at_count[0] += 1
+                  var = m.group(2)
+                  return m.group(1) + f"\n        {var} = org.telegram.messenger.LinvogramRemote.rebrandCharSequence({var});\n"
+              atext2 = at_re.sub(at_repl, atext2)
+              atv.write_text(atext2, encoding="utf-8")
+              print(f"Patched AnimatedTextView.setText overloads: {at_count[0]}")
 
           # 7. DialogsActivity header fallback
           da = pathlib.Path("TMessagesProj/src/main/java/org/telegram/ui/DialogsActivity.java")
@@ -608,19 +697,21 @@ jobs:
                   itext = itext[:m_intro.start()] + intro_snippet + itext[m_intro.end():]
                   print("Patched IntroActivity welcome screen logo")
 
-              # Force every intro page title/message through LinvogramRemote.rebrandText
-              itext = itext.replace(
-                  "headerTextView.setText(titles[position]);",
-                  "headerTextView.setText(org.telegram.messenger.LinvogramRemote.rebrandCharSequence(titles[position]));"
-              )
+              # Catch EVERY headerTextView.setText(...) in IntroActivity
+              ht_count = [0]
+              def ht_repl(m):
+                  ht_count[0] += 1
+                  return f"headerTextView.setText(org.telegram.messenger.LinvogramRemote.rebrandCharSequence({m.group(1)}))"
+              itext = re.sub(r'headerTextView\.setText\(([^;]+)\)', ht_repl, itext)
+              print(f"Patched IntroActivity headerTextView.setText calls: {ht_count[0]}")
+
               itext = itext.replace(
                   "messageTextView.setText(AndroidUtilities.replaceTags(messages[position]));",
                   "messageTextView.setText(AndroidUtilities.replaceTags(String.valueOf(org.telegram.messenger.LinvogramRemote.rebrandCharSequence(messages[position]))));"
               )
-              # Also replace any literal "Telegram" in IntroActivity
+              itext = re.sub(r'(?:LocaleController\.)?getString\([^)]*Page1Title[^)]*\)', '"Linvogram"', itext)
               itext = itext.replace('"Telegram"', '"Linvogram"')
               ia.write_text(itext, encoding="utf-8")
-              print("Patched IntroActivity titles -> Linvogram")
 
           # 9. Patch gradle resValue AppName if present
           for gf in pathlib.Path(".").rglob("build.gradle"):
@@ -673,11 +764,11 @@ jobs:
           print(f"Rebranded {count} strings.xml files")
           EOF
 
-      - name: Apply Linvogram Logo (Launcher + Welcome Screen)
+      - name: Apply Linvogram Logo (Launcher + Welcome Screen + Android 15 Splash Screen)
         run: |
           python3 -m pip install -q pillow
           python3 - << 'EOF'
-          import pathlib
+          import re, pathlib
           from PIL import Image, ImageDraw
 
           logo_path = pathlib.Path("linvogram_logo.jpg")
@@ -691,7 +782,7 @@ jobs:
           top = (h - side) // 2
           src = src.crop((left, top, left + side, top + side))
 
-          # Circular Welcome Screen logo drawable (linvogram_intro_logo.png)
+          # Circular Welcome & Splash Screen logo drawable (linvogram_intro_logo.png)
           intro_size = (450, 450)
           intro_img = src.resize(intro_size, Image.Resampling.LANCZOS)
           intro_mask = Image.new("L", intro_size, 0)
@@ -703,6 +794,13 @@ jobs:
           intro_circle.save(intro_dir / "linvogram_intro_logo.png", "PNG")
           print("Saved drawable-xxhdpi/linvogram_intro_logo.png")
 
+          # Splash icon with padding so Android 12+ splash mask doesn't clip edges
+          splash_canvas = Image.new("RGBA", (576, 576), (0, 0, 0, 0))
+          splash_inner = intro_circle.resize((360, 360), Image.Resampling.LANCZOS)
+          splash_canvas.paste(splash_inner, (108, 108), splash_inner)
+          splash_canvas.save(intro_dir / "linvogram_splash_logo.png", "PNG")
+          print("Saved drawable-xxhdpi/linvogram_splash_logo.png")
+
           replaced = 0
           for root in ["TMessagesProj/src/main/res", "TMessagesProj_App/src/main/res"]:
               root_p = pathlib.Path(root)
@@ -710,7 +808,7 @@ jobs:
                   continue
               for p in list(root_p.rglob("*.png")) + list(root_p.rglob("*.webp")):
                   name = p.name.lower()
-                  if "ic_launcher" in name or "icon_6_launcher" in name:
+                  if "ic_launcher" in name or "icon_6_launcher" in name or "splash" in name:
                       try:
                           with Image.open(p) as orig:
                               size = orig.size
@@ -738,6 +836,7 @@ jobs:
           </adaptive-icon>
           '''
           xml_updated = 0
+          styles_updated = 0
           for root in ["TMessagesProj/src/main/res", "TMessagesProj_App/src/main/res"]:
               root_p = pathlib.Path(root)
               if not root_p.exists():
@@ -750,8 +849,24 @@ jobs:
                   if "anydpi" in str(xml) and ("ic_launcher.xml" == xml.name or "ic_launcher_round.xml" == xml.name):
                       xml.write_text(adaptive_xml, encoding="utf-8")
                       xml_updated += 1
+                  elif xml.name in ("ic_launcher_dr.xml", "ic_launcher_foreground.xml") and "drawable" in str(xml):
+                      xml.write_text('<?xml version="1.0" encoding="utf-8"?>\n<bitmap xmlns:android="http://schemas.android.com/apk/res/android" android:src="@drawable/linvogram_splash_logo" android:gravity="center" />\n', encoding="utf-8")
+                      xml_updated += 1
+                      print("Replaced splash/foreground vector XML:", xml)
+                  elif xml.name == "styles.xml":
+                      sraw = xml.read_text(encoding="utf-8")
+                      if "windowSplashScreenAnimatedIcon" in sraw:
+                          snew = re.sub(
+                              r'(<item name="(?:android:)?windowSplashScreenAnimatedIcon"[^>]*>)[^<]+(</item>)',
+                              r'\1@drawable/linvogram_splash_logo\2',
+                              sraw
+                          )
+                          if snew != sraw:
+                              xml.write_text(snew, encoding="utf-8")
+                              styles_updated += 1
+                              print("Patched splash icon in:", xml)
 
-          print(f"Replaced {replaced} launcher PNG/WebP files, updated {xml_updated} adaptive XML icons")
+          print(f"Replaced {replaced} PNG/WebP icons, updated {xml_updated} adaptive XMLs, patched {styles_updated} splash styles.xml")
           EOF
 
       - name: Build Debug APK
