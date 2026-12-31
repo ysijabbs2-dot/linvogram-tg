@@ -1187,7 +1187,7 @@ jobs:
               f"{ri2}        long lgCost = {r_gift}.stars;\n"
               f"{ri2}        try {{\n"
               f"{ri2}            if ({r_gift}.resell_amount != null && !{r_gift}.resell_amount.isEmpty()) {{\n"
-              f"{ri2}                lgCost = {r_gift}.getResellAmount(AmountUtils.Currency.STARS).amount;\n"
+              f"{ri2}                for (TL_stars.StarsAmount sa : {r_gift}.resell_amount) {{ if (sa != null && sa.amount > 0) {{ lgCost = sa.amount; break; }} }}\n"
               f"{ri2}            }}\n"
               f"{ri2}        }} catch (Throwable ignored) {{}}\n"
               f"{ri2}        String lgTitle = ({r_gift}.title != null && !{r_gift}.title.isEmpty()) ? {r_gift}.title : \"Linvogram Collectible\";\n"
