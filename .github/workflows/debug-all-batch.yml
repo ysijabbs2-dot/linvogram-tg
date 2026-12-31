@@ -1,0 +1,46 @@
+name: Debug Batch Features
+
+on:
+  workflow_dispatch:
+
+jobs:
+  inspect:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+        with:
+          sparse-checkout: |
+            TMessagesProj/src/main/java/org/telegram/ui/PremiumPreviewFragment.java
+            TMessagesProj/src/main/java/org/telegram/ui/Stars/StarsController.java
+            TMessagesProj/src/main/java/org/telegram/tgnet/tl/TL_stars.java
+            TMessagesProj/src/main/java/org/telegram/messenger/AccountFrozenAlert.java
+            TMessagesProj/src/main/java/org/telegram/ui/Components/AccountFrozenAlert.java
+            TMessagesProj/src/main/java/org/telegram/ui/AccountFrozenAlert.java
+            TMessagesProj/src/main/java/org/telegram/messenger/MessagesController.java
+            TMessagesProj/src/main/java/org/telegram/ui/DialogsActivity.java
+            TMessagesProj/src/main/java/org/telegram/ui/Stars/StarsIntroActivity.java
+            TMessagesProj/src/main/res/values/strings.xml
+
+      - name: Inspect Premium footer & expiry
+        run: |
+          echo "=== strings.xml (Premium footer) ==="
+          grep -n -i -E "subscribing|TermsOfService|PrivacyPolicy|PremiumExpire|SubscriptionInfo" TMessagesProj/src/main/res/values/strings.xml | head -n 25
+          echo "=== PremiumPreviewFragment.java ==="
+          grep -n -C 2 -E "TelegramTermsOfService|PrivacyPolicy|privacyRow|statusRow|AboutPremium|subscri" TMessagesProj/src/main/java/org/telegram/ui/PremiumPreviewFragment.java | head -n 45
+
+      - name: Inspect StarsController transactions
+        run: |
+          echo "=== StarsController.java (transactions) ==="
+          grep -n -C 3 -E "class TransactionsList|public void loadTransactions|starTransactionsLoaded|transactions\[|TL_stars\.StarsTransaction" TMessagesProj/src/main/java/org/telegram/ui/Stars/StarsController.java | head -n 55
+          echo "=== TL_stars.StarsTransaction fields ==="
+          grep -n -A 28 "public static class StarsTransaction " TMessagesProj/src/main/java/org/telegram/tgnet/tl/TL_stars.java | head -n 32
+
+      - name: Inspect Freeze banner & alert
+        run: |
+          echo "=== AccountFrozenAlert files ==="
+          find TMessagesProj/src/main/java -iname "*frozen*"
+          echo "=== MessagesController frozen methods ==="
+          grep -n -C 2 -E "public boolean isFrozen|public long getFreeze|freeze_since|freeze_until|freeze_appeal" TMessagesProj/src/main/java/org/telegram/messenger/MessagesController.java | head -n 40
+          echo "=== DialogsActivity frozen banner ==="
+          grep -n -C 2 -E "AccountFrozenAlert|isFrozen|frozen" TMessagesProj/src/main/java/org/telegram/ui/DialogsActivity.java | head -n 35
