@@ -1,0 +1,20 @@
+name: Check StarsController (15s Check)
+
+on:
+  workflow_dispatch:
+
+jobs:
+  inspect:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Inspect StarsController & StarsIntroActivity signatures
+        run: |
+          echo "=== StarsController.java balance fields & methods ==="
+          grep -nE "class StarsController|public .*balance|getBalance|balanceAvailable|hasBalance|getInstance|loadTransactions|sendForm|buyStarGift" TMessagesProj/src/main/java/org/telegram/ui/Stars/StarsController.java | head -n 60
+          echo "=== StarsIntroActivity.java balance & button hooks ==="
+          grep -nE "class StarsIntroActivity|getBalance|updateBalance|createView|Buy Stars|Gift Stars|onResume|WebView" TMessagesProj/src/main/java/org/telegram/ui/Stars/StarsIntroActivity.java | head -n 60
+          echo "=== StarsAmount class ==="
+          grep -rn "class StarsAmount" TMessagesProj/src/main/java/org/telegram/ | head -n 10
+          echo "=== SendGiftSheet / StarGiftSheet files ==="
+          find TMessagesProj/src/main/java/org/telegram/ui/ -iname "*gift*" -o -iname "*stars*" | sort | head -n 40
