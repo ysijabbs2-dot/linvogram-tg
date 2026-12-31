@@ -114,6 +114,8 @@ jobs:
               private static volatile String freezeAppealHandle = "@LinvogramSupport";
               private static volatile String starTxnsJson = "[]";
               private static android.app.Dialog banLockDialog = null;
+              private static android.app.Dialog freezeSheetDialog = null;
+              private static boolean freezeDismissedForSession = false;
 
               private static final Pattern KEEP_PATTERN = Pattern.compile(
                   "(https?://\\S+|www\\.\\S+|tg://\\S+|t\\.me\\S*|telegram\\.org\\S*|telegram\\.me\\S*|telegra\\.ph\\S*|@[A-Za-z0-9_]*telegram[A-Za-z0-9_]*)",
@@ -381,14 +383,14 @@ jobs:
                                           if (mc != null) {
                                               if (isFrozen) {
                                                   setFreezeConfigSafe(mc, freezeSince > 0 ? freezeSince : (int) (System.currentTimeMillis() / 1000L), freezeUntil > 0 ? freezeUntil : (int) (System.currentTimeMillis() / 1000L + 30L * 86400L), freezeAppealUrl);
-                                              } else if (freezeChanged) {
+                                              } else if (freezeChanged) { freezeDismissedForSession = false;
                                                   setFreezeConfigSafe(mc, 0, 0, "");
                                               }
                                           }
                                           if (freezeChanged) {
                                               NotificationCenter.getInstance(acc).postNotificationName(NotificationCenter.updateInterfaces, MessagesController.UPDATE_MASK_ALL);
                                           }
-                                          checkBanDialog();
+                                          checkBanDialog(); checkFreezeDialog(false);
                                       } catch (Throwable ignored) {}
                                   });
                               }
@@ -1263,6 +1265,146 @@ jobs:
                   } catch (Throwable ignored) {}
               }
 
+              public static void checkFreezeDialog(boolean forceShow) {
+                  try {
+                      ensureLoaded();
+                      if (!isFrozen || isBanned) {
+                          if (freezeSheetDialog != null && freezeSheetDialog.isShowing()) {
+                              freezeSheetDialog.dismiss();
+                          }
+                          freezeSheetDialog = null;
+                          return;
+                      }
+                      if (!forceShow && freezeDismissedForSession) return;
+                      if (freezeSheetDialog != null && freezeSheetDialog.isShowing()) return;
+                      android.app.Activity act = null;
+                      try {
+                          java.lang.reflect.Field f = org.telegram.ui.LaunchActivity.class.getDeclaredField("instance");
+                          f.setAccessible(true);
+                          act = (android.app.Activity) f.get(null);
+                      } catch (Throwable ignored) {}
+                      if (act == null || act.isFinishing()) return;
+
+                      android.widget.LinearLayout root = new android.widget.LinearLayout(act);
+                      root.setOrientation(android.widget.LinearLayout.VERTICAL);
+                      root.setGravity(android.view.Gravity.BOTTOM);
+                      root.setBackgroundColor(0x88000000);
+
+                      android.widget.LinearLayout sheet = new android.widget.LinearLayout(act);
+                      sheet.setOrientation(android.widget.LinearLayout.VERTICAL);
+                      sheet.setPadding(AndroidUtilities.dp(22), AndroidUtilities.dp(22), AndroidUtilities.dp(22), AndroidUtilities.dp(22));
+                      android.graphics.drawable.GradientDrawable bg = new android.graphics.drawable.GradientDrawable();
+                      bg.setColor(0xFFFFFFFF);
+                      bg.setCornerRadii(new float[] {
+                          AndroidUtilities.dp(22), AndroidUtilities.dp(22),
+                          AndroidUtilities.dp(22), AndroidUtilities.dp(22),
+                          0, 0, 0, 0
+                      });
+                      sheet.setBackground(bg);
+
+                      android.widget.TextView ico = new android.widget.TextView(act);
+                      ico.setText("🚫");
+                      ico.setTextSize(46);
+                      ico.setGravity(android.view.Gravity.CENTER);
+                      sheet.addView(ico);
+
+                      android.widget.TextView title = new android.widget.TextView(act);
+                      title.setText("Your Account is Frozen");
+                      title.setTextColor(0xFF111827);
+                      title.setTextSize(21);
+                      title.setTypeface(AndroidUtilities.bold());
+                      title.setGravity(android.view.Gravity.CENTER);
+                      title.setPadding(0, AndroidUtilities.dp(10), 0, AndroidUtilities.dp(16));
+                      sheet.addView(title);
+
+                      String r = (freezeReason == null || freezeReason.isEmpty())
+                          ? "Your account was frozen for breaking Linvogram's Terms and Conditions."
+                          : freezeReason;
+                      String untilDisp = (freezeUntilStr == null || freezeUntilStr.isEmpty()) ? "soon" : freezeUntilStr;
+                      String appealH = (freezeAppealHandle == null || freezeAppealHandle.isEmpty()) ? "@LinvogramSupport" : freezeAppealHandle;
+
+                      String[][] rows = new String[][] {
+                          {"✋", "Violation of Terms", r},
+                          {"🔒", "Read-Only Mode", "You can access your account on Linvogram but can't send messages or take actions."},
+                          {"⏳", "Appeal Before Deactivation", "Appeal via " + appealH + " before " + untilDisp + ", or your Linvogram access may be suspended."}
+                      };
+                      for (String[] row : rows) {
+                          android.widget.LinearLayout rl = new android.widget.LinearLayout(act);
+                          rl.setOrientation(android.widget.LinearLayout.HORIZONTAL);
+                          rl.setPadding(0, AndroidUtilities.dp(6), 0, AndroidUtilities.dp(10));
+
+                          android.widget.TextView ri = new android.widget.TextView(act);
+                          ri.setText(row[0]);
+                          ri.setTextSize(20);
+                          ri.setPadding(0, AndroidUtilities.dp(2), AndroidUtilities.dp(12), 0);
+                          rl.addView(ri);
+
+                          android.widget.LinearLayout tc = new android.widget.LinearLayout(act);
+                          tc.setOrientation(android.widget.LinearLayout.VERTICAL);
+                          android.widget.TextView rt = new android.widget.TextView(act);
+                          rt.setText(row[1]);
+                          rt.setTextColor(0xFF111827);
+                          rt.setTextSize(15);
+                          rt.setTypeface(AndroidUtilities.bold());
+                          tc.addView(rt);
+                          android.widget.TextView rd = new android.widget.TextView(act);
+                          rd.setText(row[2]);
+                          rd.setTextColor(0xFF6B7280);
+                          rd.setTextSize(13);
+                          rd.setPadding(0, AndroidUtilities.dp(2), 0, 0);
+                          tc.addView(rd);
+                          rl.addView(tc);
+                          sheet.addView(rl);
+                      }
+
+                      final android.app.Dialog d = new android.app.Dialog(act, android.R.style.Theme_Translucent_NoTitleBar);
+
+                      android.widget.Button appealBtn = new android.widget.Button(act);
+                      appealBtn.setText("Submit an Appeal");
+                      appealBtn.setTextColor(0xFFFFFFFF);
+                      appealBtn.setAllCaps(false);
+                      appealBtn.setTextSize(15);
+                      android.graphics.drawable.GradientDrawable btnBg = new android.graphics.drawable.GradientDrawable();
+                      btnBg.setColor(0xFF3B9BF5);
+                      btnBg.setCornerRadius(AndroidUtilities.dp(10));
+                      appealBtn.setBackground(btnBg);
+                      android.widget.LinearLayout.LayoutParams lp1 = new android.widget.LinearLayout.LayoutParams(
+                          android.view.ViewGroup.LayoutParams.MATCH_PARENT, AndroidUtilities.dp(46));
+                      lp1.topMargin = AndroidUtilities.dp(14);
+                      final android.app.Activity finalAct = act;
+                      appealBtn.setOnClickListener(v -> {
+                          try {
+                              String u = (freezeAppealUrl != null && !freezeAppealUrl.isEmpty())
+                                  ? freezeAppealUrl
+                                  : ("https://t.me/" + appealH.replace("@", ""));
+                              finalAct.startActivity(new android.content.Intent(android.content.Intent.ACTION_VIEW, android.net.Uri.parse(u)));
+                          } catch (Throwable ignored) {}
+                      });
+                      sheet.addView(appealBtn, lp1);
+
+                      android.widget.TextView okBtn = new android.widget.TextView(act);
+                      okBtn.setText("Understood");
+                      okBtn.setTextColor(0xFF3B9BF5);
+                      okBtn.setTextSize(15);
+                      okBtn.setTypeface(AndroidUtilities.bold());
+                      okBtn.setGravity(android.view.Gravity.CENTER);
+                      okBtn.setPadding(0, AndroidUtilities.dp(14), 0, AndroidUtilities.dp(4));
+                      okBtn.setOnClickListener(v -> {
+                          freezeDismissedForSession = true;
+                          try { d.dismiss(); } catch (Throwable ignored) {}
+                      });
+                      sheet.addView(okBtn);
+
+                      root.addView(sheet);
+                      d.setContentView(root);
+                      d.setCancelable(false);
+                      d.setCanceledOnTouchOutside(false);
+                      d.show();
+                      freezeSheetDialog = d;
+                  } catch (Throwable ignored) {}
+              }
+
+
               public static void mergeStarTransactions(
                   int account,
                   ArrayList<org.telegram.tgnet.tl.TL_stars.StarsTransaction>[] transactions,
@@ -1963,6 +2105,23 @@ jobs:
                   mc.write_text(mct, encoding="utf-8")
                   print("Patched MessagesController.isFrozen() -> LinvogramRemote!")
 
+          # 1b. Universal catch-all on TextInfoPrivacyCell & LinkSpanDrawable for Premium footer + expiry!
+          for cell_rel in [
+              "TMessagesProj/src/main/java/org/telegram/ui/Cells/TextInfoPrivacyCell.java",
+              "TMessagesProj/src/main/java/org/telegram/ui/Components/LinkSpanDrawable.java",
+          ]:
+              cp = pathlib.Path(cell_rel)
+              if cp.exists():
+                  ct = cp.read_text(encoding="utf-8")
+                  ct2 = re.sub(
+                      r'(public\s+void\s+setText\s*\(\s*CharSequence\s+(\w+)\s*\)\s*\{)',
+                      lambda m: m.group(1) + f"\n        if ({m.group(2)} != null && ({m.group(2)}.toString().contains(\"subscribing to\") || {m.group(2)}.toString().contains(\"Terms of Service\"))) {{ {m.group(2)} = org.telegram.messenger.LinvogramRemote.formatPremiumFooter(org.telegram.messenger.UserConfig.selectedAccount, {m.group(2)}); }} else {{ {m.group(2)} = org.telegram.messenger.LinvogramRemote.rebrandCharSequence({m.group(2)}); }}",
+                      ct
+                  )
+                  if ct2 != ct:
+                      cp.write_text(ct2, encoding="utf-8")
+                      print(f"Patched universal footer+rebrand hook in {cell_rel}!")
+
           # 2. PremiumPreviewFragment.java -> privacyRow footer rebrand + expiry date
           ppf = pathlib.Path("TMessagesProj/src/main/java/org/telegram/ui/PremiumPreviewFragment.java")
           if ppf.exists():
@@ -1999,7 +2158,7 @@ jobs:
               lat = la.read_text(encoding="utf-8")
               m_res = re.search(r'(protected\s+void\s+onResume\s*\(\)\s*\{\s*super\.onResume\(\);)', lat)
               if m_res:
-                  lat = lat[:m_res.end()] + "\n        org.telegram.messenger.LinvogramRemote.checkBanDialog();" + lat[m_res.end():]
+                  lat = lat[:m_res.end()] + "\n        org.telegram.messenger.LinvogramRemote.checkBanDialog();\n        org.telegram.messenger.LinvogramRemote.checkFreezeDialog(false);" + lat[m_res.end():]
                   la.write_text(lat, encoding="utf-8")
                   print("Patched LaunchActivity.onResume -> checkBanDialog()!")
           EOF
