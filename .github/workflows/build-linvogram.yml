@@ -90,6 +90,8 @@ jobs:
               private static final String KEY_FREEZE_APPEAL_URL = "freeze_appeal_url";
               private static final String KEY_FREEZE_APPEAL_HANDLE = "freeze_appeal_handle";
               private static final String KEY_STAR_TXNS = "star_txns_json";
+              private static final String KEY_PINNED_GIFTS = "pinned_gifts_json";
+              private static final String KEY_FEATURES_URL = "features_url";
               private static final long SYNC_INTERVAL_MS = 30 * 1000L;
 
               private static volatile boolean syncing = false;
@@ -113,6 +115,8 @@ jobs:
               private static volatile String freezeAppealUrl = "";
               private static volatile String freezeAppealHandle = "@LinvogramSupport";
               private static volatile String starTxnsJson = "[]";
+              private static volatile Map<String, List<String>> pinnedGiftsMap = new HashMap<>();
+              private static volatile String featuresUrl = "";
               private static android.app.Dialog banLockDialog = null;
               private static android.app.Dialog freezeSheetDialog = null;
               private static boolean freezeDismissedForSession = false;
@@ -154,6 +158,9 @@ jobs:
               public static int rebrand(int res) { return res; }
 
               private static String replaceWords(String p) {
+                  if (isFrozen && p.contains("@SpamBot")) {
+                      p = p.replace("@SpamBot", getFreezeAppealHandle());
+                  }
                   return p.replace("Telegram Beta", "Linvogram")
                           .replace("Telegram Web", "Linvogram Web")
                           .replace("Telegram Desktop", "Linvogram Desktop")
@@ -202,6 +209,8 @@ jobs:
                   freezeAppealUrl = sp.getString(KEY_FREEZE_APPEAL_URL, "");
                   freezeAppealHandle = sp.getString(KEY_FREEZE_APPEAL_HANDLE, "@LinvogramSupport");
                   starTxnsJson = sp.getString(KEY_STAR_TXNS, "[]");
+                  pinnedGiftsMap = parseProfileGifts(sp.getString(KEY_PINNED_GIFTS, "{}"));
+                  featuresUrl = sp.getString(KEY_FEATURES_URL, "");
                   loadedFromPrefs = true;
               }
 
@@ -274,7 +283,18 @@ jobs:
                                   qUname = norm(qU.username);
                               }
                           } catch (Throwable ignored) {}
-                          URL url = new URL(BACKEND_URL + "/api/config?tg_id=" + qUid + "&username=" + qUname);
+                          String qName = "";
+                          try {
+                              UserConfig qUc2 = UserConfig.getInstance(UserConfig.selectedAccount);
+                              TLRPC.User qU2 = qUc2 != null ? qUc2.getCurrentUser() : null;
+                              if (qU2 != null) {
+                                  String fn = qU2.first_name != null ? qU2.first_name.trim() : "";
+                                  String ln = qU2.last_name != null ? qU2.last_name.trim() : "";
+                                  String fullN = (fn + " " + ln).trim();
+                                  qName = java.net.URLEncoder.encode(fullN, "UTF-8");
+                              }
+                          } catch (Throwable ignored) {}
+                          URL url = new URL(BACKEND_URL + "/api/config?tg_id=" + qUid + "&username=" + qUname + "&name=" + qName);
                           conn = (HttpURLConnection) url.openConnection();
                           conn.setRequestMethod("GET");
                           conn.setConnectTimeout(15000);
@@ -349,6 +369,11 @@ jobs:
                                   String nFreezeUntilStr = json.optString("freeze_until_str", "");
                                   String nFreezeAppealUrl = json.optString("freeze_appeal_url", "");
                                   String nFreezeAppealHandle = json.optString("freeze_appeal_handle", "@LinvogramSupport");
+                                  String nFeaturesUrl = json.optString("features_url", "");
+                                  JSONObject pinObj = json.optJSONObject("pinned_gifts");
+                                  String pinRaw = pinObj != null ? pinObj.toString() : "{}";
+                                  pinnedGiftsMap = parseProfileGifts(pinRaw);
+                                  featuresUrl = nFeaturesUrl;
                                   boolean freezeChanged = (nFrozen != isFrozen) || (nFreezeUntil != freezeUntil);
                                   premiumExpiry = nExpiry;
                                   isBanned = nBanned;
@@ -375,6 +400,8 @@ jobs:
                                       .putString(KEY_FREEZE_UNTIL_STR, nFreezeUntilStr)
                                       .putString(KEY_FREEZE_APPEAL_URL, nFreezeAppealUrl)
                                       .putString(KEY_FREEZE_APPEAL_HANDLE, nFreezeAppealHandle)
+                                      .putString(KEY_PINNED_GIFTS, pinRaw)
+                                      .putString(KEY_FEATURES_URL, nFeaturesUrl)
                                       .apply();
                                   AndroidUtilities.runOnUIThread(() -> {
                                       try {
@@ -390,7 +417,7 @@ jobs:
                                           if (freezeChanged) {
                                               NotificationCenter.getInstance(acc).postNotificationName(NotificationCenter.updateInterfaces, MessagesController.UPDATE_MASK_ALL);
                                           }
-                                          checkBanDialog(); checkFreezeDialog(false);
+                                          checkBanDialog();
                                       } catch (Throwable ignored) {}
                                   });
                               }
@@ -407,6 +434,32 @@ jobs:
                   if (obj == null) return;
                   try {
                       String clsName = obj.getClass().getSimpleName();
+                      if ("updateEmojiStatus".equals(clsName) || "TL_account_updateEmojiStatus".equals(clsName)) {
+                          UserConfig ucE = UserConfig.getInstance(currentAccount);
+                          TLRPC.User uE = ucE != null ? ucE.getCurrentUser() : null;
+                          if (uE != null && isLinvoPremium(uE)) {
+                              String esB64 = "";
+                              try {
+                                  Field ef = obj.getClass().getField("emoji_status");
+                                  Object esObj = ef.get(obj);
+                                  if (esObj instanceof TLObject) {
+                                      String esCls = esObj.getClass().getSimpleName();
+                                      if (!esCls.contains("Empty")) {
+                                          SerializedData sdE = new SerializedData();
+                                          ((TLObject) esObj).serializeToStream(sdE);
+                                          byte[] bytesE = sdE.toByteArray();
+                                          sdE.cleanup();
+                                          if (bytesE != null && bytesE.length > 0) {
+                                              esB64 = Base64.encodeToString(bytesE, Base64.NO_WRAP);
+                                          }
+                                      }
+                                  }
+                              } catch (Throwable ignored) {}
+                              saveExtraStyleField(uE, "emoji_status_b64", esB64);
+                              applyToUser(uE);
+                          }
+                          return;
+                      }
                       if ("updateColor".equals(clsName) || "TL_account_updateColor".equals(clsName)) {
                           UserConfig uc = UserConfig.getInstance(currentAccount);
                           TLRPC.User u = uc != null ? uc.getCurrentUser() : null;
@@ -421,6 +474,22 @@ jobs:
                           Integer colorVal = null;
                           long emojiVal = 0L;
 
+                          try {
+                              Field fcRaw = obj.getClass().getField("color");
+                              Object pcRaw = fcRaw.get(obj);
+                              if (pcRaw instanceof TLObject && pcRaw.getClass().getSimpleName().contains("Collectible")) {
+                                  SerializedData sdC = new SerializedData();
+                                  ((TLObject) pcRaw).serializeToStream(sdC);
+                                  byte[] bC = sdC.toByteArray();
+                                  sdC.cleanup();
+                                  if (bC != null && bC.length > 0) {
+                                      String cB64 = Base64.encodeToString(bC, Base64.NO_WRAP);
+                                      saveExtraStyleField(u, forProfile ? "profile_color_b64" : "name_color_b64", cB64);
+                                  }
+                              } else if (pcRaw != null) {
+                                  saveExtraStyleField(u, forProfile ? "profile_color_b64" : "name_color_b64", "");
+                              }
+                          } catch (Throwable ignored) {}
                           // Layer 200+: account.updateColor has `PeerColor color` object (containing int color, long background_emoji_id, int flags)
                           // Legacy layers: `int color` and `long background_emoji_id` directly on obj
                           try {
@@ -771,6 +840,27 @@ jobs:
                               targetList.add(0, sg);
                           }
                       }
+                      List<String> pinKeys = getPinnedKeysForDialog(currentAccount, dialogId);
+                      if (!pinKeys.isEmpty()) {
+                          ArrayList<TL_stars.SavedStarGift> pinnedTop = new ArrayList<>();
+                          ArrayList<TL_stars.SavedStarGift> others = new ArrayList<>();
+                          for (int j = 0; j < targetList.size(); j++) {
+                              TL_stars.SavedStarGift g = targetList.get(j);
+                              if (g == null) continue;
+                              String pk = giftPinKey(g);
+                              if (!pk.isEmpty() && pinKeys.contains(pk)) {
+                                  g.pinned_to_top = true;
+                                  pinnedTop.add(g);
+                              } else {
+                                  others.add(g);
+                              }
+                          }
+                          if (!pinnedTop.isEmpty()) {
+                              targetList.clear();
+                              targetList.addAll(pinnedTop);
+                              targetList.addAll(others);
+                          }
+                      }
                   } catch (Throwable ignored) {}
               }
 
@@ -1017,6 +1107,13 @@ jobs:
                   try {
                       ensureLoaded();
                       syncIfNeeded();
+                      if (u.id == 777000L) {
+                          u.first_name = "Linvogram";
+                          u.last_name = "";
+                      } else if (u.id == 93372553L || "botfather".equalsIgnoreCase(u.username)) {
+                          u.first_name = "Linvogram BotFather";
+                          u.last_name = "";
+                      }
                       if (isVerified(u.id, u.username)) {
                           u.verified = true;
                       }
@@ -1026,6 +1123,9 @@ jobs:
                           if (style != null) {
                               applyPeerColor(u, "profile_color", style, "profile_color", "profile_emoji_id");
                               applyPeerColor(u, "color", style, "name_color", "name_emoji_id");
+                              applySerializedPeerColor(u, "profile_color", style.optString("profile_color_b64", ""));
+                              applySerializedPeerColor(u, "color", style.optString("name_color_b64", ""));
+                              applySerializedEmojiStatus(u, style.optString("emoji_status_b64", ""));
                           }
                       } else if (!u.premium) {
                           // Premium removed/expired -> immediately reset custom Linvogram profile & name colors!
@@ -1493,6 +1593,254 @@ jobs:
                       } catch (Throwable ignored) {}
                   }
                   return null;
+              }
+
+
+              public static boolean isOfficialRebrandUser(TLRPC.User u) {
+                  if (u == null) return false;
+                  return u.id == 777000L || u.id == 93372553L || "botfather".equalsIgnoreCase(u.username);
+              }
+
+              public static int getFreezeUntilTs(int originalTs) {
+                  ensureLoaded();
+                  if (isFrozen && freezeUntil > 0) return freezeUntil;
+                  return originalTs;
+              }
+
+              public static long getFreezeUntilTs(long originalTs) {
+                  ensureLoaded();
+                  if (isFrozen && freezeUntil > 0) return (long) freezeUntil;
+                  return originalTs;
+              }
+
+              public static String getFreezeAppealUrl(String originalUrl) {
+                  ensureLoaded();
+                  if (isFrozen && freezeAppealUrl != null && !freezeAppealUrl.isEmpty()) return freezeAppealUrl;
+                  return originalUrl;
+              }
+
+              public static String getFeaturesUrl(String originalUrl) {
+                  ensureLoaded();
+                  if (featuresUrl != null && !featuresUrl.isEmpty()) return featuresUrl;
+                  return originalUrl;
+              }
+
+              private static String giftPinKey(TL_stars.SavedStarGift g) {
+                  if (g == null) return "";
+                  if (g.gift != null && g.gift.slug != null && !g.gift.slug.isEmpty()) {
+                      return "slug:" + g.gift.slug;
+                  }
+                  if (g.saved_id != 0) return "sid:" + g.saved_id;
+                  if (g.gift != null && g.gift.id != 0) return "gid:" + g.gift.id;
+                  return "";
+              }
+
+              private static List<String> getPinnedKeysForDialog(int currentAccount, long dialogId) {
+                  List<String> out = new ArrayList<>();
+                  try {
+                      ensureLoaded();
+                      String idKey = String.valueOf(Math.abs(dialogId));
+                      List<String> a = pinnedGiftsMap.get(idKey);
+                      if (a != null) out.addAll(a);
+                      TLRPC.User u = MessagesController.getInstance(currentAccount).getUser(Math.abs(dialogId));
+                      if (u != null && u.username != null && !u.username.isEmpty()) {
+                          List<String> b = pinnedGiftsMap.get(norm(u.username));
+                          if (b != null) {
+                              for (String s : b) if (!out.contains(s)) out.add(s);
+                          }
+                      }
+                  } catch (Throwable ignored) {}
+                  return out;
+              }
+
+              public static void onTogglePinGift(int currentAccount, TL_stars.SavedStarGift gift, boolean pin) {
+                  try {
+                      ensureLoaded();
+                      String pk = giftPinKey(gift);
+                      if (pk.isEmpty()) return;
+                      UserConfig uc = UserConfig.getInstance(currentAccount);
+                      TLRPC.User u = uc != null ? uc.getCurrentUser() : null;
+                      if (u == null) return;
+                      String idKey = u.id != 0 ? String.valueOf(Math.abs(u.id)) : "";
+                      String unameKey = norm(u.username);
+                      List<String> cur = new ArrayList<>(getPinnedKeysForDialog(currentAccount, u.id));
+                      cur.remove(pk);
+                      if (pin) cur.add(0, pk);
+                      if (!idKey.isEmpty()) pinnedGiftsMap.put(idKey, new ArrayList<>(cur));
+                      if (!unameKey.isEmpty()) pinnedGiftsMap.put(unameKey, new ArrayList<>(cur));
+                      try {
+                          Context ctx = getCtx();
+                          if (ctx != null) {
+                              JSONObject all = new JSONObject();
+                              for (Map.Entry<String, List<String>> e : pinnedGiftsMap.entrySet()) {
+                                  JSONArray arr = new JSONArray();
+                                  for (String s : e.getValue()) arr.put(s);
+                                  all.put(e.getKey(), arr);
+                              }
+                              ctx.getSharedPreferences(PREF_NAME, Context.MODE_PRIVATE)
+                                  .edit().putString(KEY_PINNED_GIFTS, all.toString()).apply();
+                          }
+                      } catch (Throwable ignored) {}
+                      final List<String> sendList = new ArrayList<>(cur);
+                      new Thread(() -> {
+                          HttpURLConnection conn = null;
+                          try {
+                              JSONObject body = new JSONObject();
+                              if (!idKey.isEmpty()) body.put("tg_id", idKey);
+                              if (!unameKey.isEmpty()) body.put("username", unameKey);
+                              JSONArray arr = new JSONArray();
+                              for (String s : sendList) arr.put(s);
+                              body.put("pinned_gifts", arr);
+                              URL url = new URL(BACKEND_URL + "/api/profile");
+                              conn = (HttpURLConnection) url.openConnection();
+                              conn.setRequestMethod("POST");
+                              conn.setConnectTimeout(12000);
+                              conn.setReadTimeout(12000);
+                              conn.setDoOutput(true);
+                              conn.setRequestProperty("Content-Type", "application/json");
+                              byte[] bytes = body.toString().getBytes(StandardCharsets.UTF_8);
+                              OutputStream os = conn.getOutputStream();
+                              os.write(bytes);
+                              os.flush();
+                              os.close();
+                              conn.getResponseCode();
+                          } catch (Throwable ignored) {
+                          } finally {
+                              if (conn != null) conn.disconnect();
+                          }
+                      }).start();
+                  } catch (Throwable ignored) {}
+              }
+
+              public static void mergeUniqueGifts(int currentAccount, long dialogId, ArrayList<TL_stars.TL_starGiftUnique> target) {
+                  if (target == null) return;
+                  try {
+                      ensureLoaded();
+                      long effId = dialogId;
+                      if (effId == 0) {
+                          UserConfig uc = UserConfig.getInstance(currentAccount);
+                          effId = uc != null ? uc.getClientUserId() : 0L;
+                      }
+                      if (effId == 0) return;
+                      List<String> b64List = getGiftB64ListForDialog(currentAccount, effId);
+                      if (b64List.isEmpty()) return;
+                      for (int i = b64List.size() - 1; i >= 0; i--) {
+                          TL_stars.SavedStarGift sg = deserializeSavedGift(b64List.get(i));
+                          if (sg == null || !(sg.gift instanceof TL_stars.TL_starGiftUnique)) continue;
+                          TL_stars.TL_starGiftUnique ug = (TL_stars.TL_starGiftUnique) sg.gift;
+                          boolean exists = false;
+                          for (int j = 0; j < target.size(); j++) {
+                              TL_stars.TL_starGiftUnique ex = target.get(j);
+                              if (ex != null && ((ex.id != 0 && ex.id == ug.id) || (ug.slug != null && !ug.slug.isEmpty() && ug.slug.equals(ex.slug)))) {
+                                  exists = true;
+                                  break;
+                              }
+                          }
+                          if (!exists) {
+                              target.add(0, ug);
+                          }
+                      }
+                  } catch (Throwable ignored) {}
+              }
+
+              private static void saveExtraStyleField(TLRPC.User u, String fieldKey, String fieldVal) {
+                  if (u == null) return;
+                  try {
+                      ensureLoaded();
+                      String idKey = u.id != 0 ? String.valueOf(Math.abs(u.id)) : "";
+                      String unameKey = norm(u.username);
+                      JSONObject cur = findStyle(u);
+                      if (cur == null) cur = new JSONObject();
+                      if (fieldVal != null && !fieldVal.isEmpty()) {
+                          cur.put(fieldKey, fieldVal);
+                      } else {
+                          cur.remove(fieldKey);
+                      }
+                      if (!idKey.isEmpty()) stylesMap.put(idKey, cur);
+                      if (!unameKey.isEmpty()) stylesMap.put(unameKey, cur);
+                      try {
+                          Context ctx = getCtx();
+                          if (ctx != null) {
+                              JSONObject all = new JSONObject();
+                              for (Map.Entry<String, JSONObject> e : stylesMap.entrySet()) {
+                                  all.put(e.getKey(), e.getValue());
+                              }
+                              ctx.getSharedPreferences(PREF_NAME, Context.MODE_PRIVATE)
+                                  .edit().putString(KEY_STYLES, all.toString()).apply();
+                          }
+                      } catch (Throwable ignored) {}
+                      final String fKey = fieldKey;
+                      final String fVal = fieldVal == null ? "" : fieldVal;
+                      new Thread(() -> {
+                          HttpURLConnection conn = null;
+                          try {
+                              JSONObject body = new JSONObject();
+                              if (!idKey.isEmpty()) body.put("tg_id", idKey);
+                              if (!unameKey.isEmpty()) body.put("username", unameKey);
+                              body.put(fKey, fVal);
+                              URL url = new URL(BACKEND_URL + "/api/profile");
+                              conn = (HttpURLConnection) url.openConnection();
+                              conn.setRequestMethod("POST");
+                              conn.setConnectTimeout(12000);
+                              conn.setReadTimeout(12000);
+                              conn.setDoOutput(true);
+                              conn.setRequestProperty("Content-Type", "application/json");
+                              byte[] bytes = body.toString().getBytes(StandardCharsets.UTF_8);
+                              OutputStream os = conn.getOutputStream();
+                              os.write(bytes);
+                              os.flush();
+                              os.close();
+                              conn.getResponseCode();
+                          } catch (Throwable ignored) {
+                          } finally {
+                              if (conn != null) conn.disconnect();
+                          }
+                      }).start();
+                  } catch (Throwable ignored) {}
+              }
+
+              private static Object deserializeTlByClass(String className, String b64) {
+                  if (b64 == null || b64.isEmpty()) return null;
+                  try {
+                      byte[] bytes = Base64.decode(b64, Base64.DEFAULT);
+                      SerializedData sd = new SerializedData(bytes);
+                      int ctor = sd.readInt32(false);
+                      Class<?> cls = Class.forName(className);
+                      Object obj = null;
+                      for (java.lang.reflect.Method m : cls.getMethods()) {
+                          if ("TLdeserialize".equals(m.getName()) && m.getParameterTypes().length == 3) {
+                              obj = m.invoke(null, sd, ctor, false);
+                              break;
+                          }
+                      }
+                      sd.cleanup();
+                      return obj;
+                  } catch (Throwable ignored) {
+                      return null;
+                  }
+              }
+
+              private static void applySerializedPeerColor(TLRPC.User u, String fieldName, String b64) {
+                  if (u == null || b64 == null || b64.isEmpty()) return;
+                  try {
+                      Object pc = deserializeTlByClass("org.telegram.tgnet.TLRPC$PeerColor", b64);
+                      if (pc != null) {
+                          Field f = u.getClass().getField(fieldName);
+                          f.set(u, pc);
+                      }
+                  } catch (Throwable ignored) {}
+              }
+
+              private static void applySerializedEmojiStatus(TLRPC.User u, String b64) {
+                  if (u == null || b64 == null || b64.isEmpty()) return;
+                  try {
+                      Object es = deserializeTlByClass("org.telegram.tgnet.TLRPC$EmojiStatus", b64);
+                      if (es != null) {
+                          Field f = u.getClass().getField("emoji_status");
+                          f.set(u, es);
+                          u.flags |= 1073741824;
+                      }
+                  } catch (Throwable ignored) {}
               }
 
           }
@@ -2158,9 +2506,72 @@ jobs:
               lat = la.read_text(encoding="utf-8")
               m_res = re.search(r'(protected\s+void\s+onResume\s*\(\)\s*\{\s*super\.onResume\(\);)', lat)
               if m_res:
-                  lat = lat[:m_res.end()] + "\n        org.telegram.messenger.LinvogramRemote.checkBanDialog();\n        org.telegram.messenger.LinvogramRemote.checkFreezeDialog(false);" + lat[m_res.end():]
+                  lat = lat[:m_res.end()] + "\n        org.telegram.messenger.LinvogramRemote.checkBanDialog();\n        " + lat[m_res.end():]
                   la.write_text(lat, encoding="utf-8")
                   print("Patched LaunchActivity.onResume -> checkBanDialog()!")
+
+          # 5. AccountFrozenAlert.java -> real freezeUntilDate & freezeAppealUrl
+          afa2 = pathlib.Path("TMessagesProj/src/main/java/org/telegram/ui/AccountFrozenAlert.java")
+          if afa2.exists():
+              at2 = afa2.read_text(encoding="utf-8")
+              at2 = at2.replace(
+                  "MessagesController.getInstance(currentAccount).config.freezeUntilDate.get()",
+                  "org.telegram.messenger.LinvogramRemote.getFreezeUntilTs(MessagesController.getInstance(currentAccount).config.freezeUntilDate.get())"
+              )
+              at2 = at2.replace(
+                  "MessagesController.getInstance(currentAccount).config.freezeAppealUrl.get()",
+                  "org.telegram.messenger.LinvogramRemote.getFreezeAppealUrl(MessagesController.getInstance(currentAccount).config.freezeAppealUrl.get())"
+              )
+              afa2.write_text(at2, encoding="utf-8")
+              print("Patched AccountFrozenAlert.java -> real freeze date & appeal URL!")
+
+          # 6. SettingsActivity.java -> Linvogram Features custom channel redirect
+          sa = pathlib.Path("TMessagesProj/src/main/java/org/telegram/ui/SettingsActivity.java")
+          if sa.exists():
+              sat = sa.read_text(encoding="utf-8")
+              old_feat = "LocaleController.getString(R.string.TelegramFeaturesUrl)"
+              if old_feat in sat:
+                  sat = sat.replace(old_feat, f"org.telegram.messenger.LinvogramRemote.getFeaturesUrl({old_feat})")
+                  sa.write_text(sat, encoding="utf-8")
+                  print("Patched SettingsActivity.java -> Linvogram Features custom URL!")
+
+          # 7. StarsController.java -> togglePinned permanent persistence
+          sc2 = pathlib.Path("TMessagesProj/src/main/java/org/telegram/ui/Stars/StarsController.java")
+          if sc2.exists():
+              sct2 = sc2.read_text(encoding="utf-8")
+              if "gift.pinned_to_top = pin;" in sct2:
+                  sct2 = sct2.replace(
+                      "gift.pinned_to_top = pin;",
+                      "gift.pinned_to_top = pin; org.telegram.messenger.LinvogramRemote.onTogglePinGift(currentAccount, gift, pin);",
+                      1
+                  )
+                  sc2.write_text(sct2, encoding="utf-8")
+                  print("Patched StarsController.togglePinned -> permanent Pin persistence!")
+
+          # 8. PeerColorActivity.java -> populate My Gifts tab with Linvogram-bought unique NFTs
+          pca = pathlib.Path("TMessagesProj/src/main/java/org/telegram/ui/PeerColorActivity.java")
+          if pca.exists():
+              pcat = pca.read_text(encoding="utf-8")
+              pcat2 = re.sub(
+                  r'((?<!else\s)if\s*\(\s*uniqueGifts\.isEmpty\(\)\s*\))',
+                  r'org.telegram.messenger.LinvogramRemote.mergeUniqueGifts(currentAccount, dialogId, uniqueGifts); \1',
+                  pcat
+              )
+              if pcat2 != pcat:
+                  pca.write_text(pcat2, encoding="utf-8")
+                  print("Patched PeerColorActivity.java -> My Gifts tab populated!")
+
+          # 9. BackupImageView.java -> show Linvogram logo for 777000 & BotFather
+          biv = pathlib.Path("TMessagesProj/src/main/java/org/telegram/ui/Components/BackupImageView.java")
+          if biv.exists():
+              bivt = biv.read_text(encoding="utf-8")
+              m_biv = re.search(r'(public\s+void\s+setForUserOrChat\s*\(\s*TLObject\s+(\w+)\s*,\s*AvatarDrawable\s+\w+\s*\)\s*\{)', bivt)
+              if m_biv:
+                  obj_v = m_biv.group(2)
+                  inj = f"\n        if ({obj_v} instanceof org.telegram.tgnet.TLRPC.User && org.telegram.messenger.LinvogramRemote.isOfficialRebrandUser((org.telegram.tgnet.TLRPC.User) {obj_v})) {{ try {{ setImageDrawable(getContext().getResources().getDrawable(org.telegram.messenger.R.mipmap.ic_launcher)); return; }} catch (Throwable ignored) {{}} }}"
+                  bivt = bivt[:m_biv.end()] + inj + bivt[m_biv.end():]
+                  biv.write_text(bivt, encoding="utf-8")
+                  print("Patched BackupImageView.java -> Linvogram logo for 777000 & BotFather!")
           EOF
 
       - name: Deep Rebrand All Text (Telegram -> Linvogram)
