@@ -48,8 +48,12 @@ jobs:
           import android.content.SharedPreferences;
           import org.json.JSONArray;
           import org.json.JSONObject;
+          import android.util.Base64;
+          import org.telegram.tgnet.SerializedData;
           import org.telegram.tgnet.TLObject;
           import org.telegram.tgnet.TLRPC;
+          import org.telegram.tgnet.tl.TL_stars;
+          import java.util.ArrayList;
           import java.io.BufferedReader;
           import java.io.InputStreamReader;
           import java.io.OutputStream;
@@ -74,6 +78,7 @@ jobs:
               private static final String KEY_VERIFIED = "verified_set";
               private static final String KEY_STYLES = "profile_styles_json";
               private static final String KEY_STARS_BALANCE = "stars_balance";
+              private static final String KEY_PROFILE_GIFTS = "profile_gifts_tl_json";
               private static final long SYNC_INTERVAL_MS = 30 * 1000L;
 
               private static volatile boolean syncing = false;
@@ -81,6 +86,7 @@ jobs:
               private static volatile Set<String> premiumSet = new HashSet<>();
               private static volatile Set<String> verifiedSet = new HashSet<>();
               private static volatile Map<String, JSONObject> stylesMap = new HashMap<>();
+              private static volatile Map<String, List<String>> profileGiftsMap = new HashMap<>();
               private static volatile long starsBalance = 0L;
               private static volatile boolean starsSyncing = false;
               private static volatile long lastStarsSync = 0L;
@@ -159,6 +165,7 @@ jobs:
                   String stylesJson = sp.getString(KEY_STYLES, "{}");
                   stylesMap = parseStyles(stylesJson);
                   starsBalance = sp.getLong(KEY_STARS_BALANCE, 0L);
+                  profileGiftsMap = parseProfileGifts(sp.getString(KEY_PROFILE_GIFTS, "{}"));
                   loadedFromPrefs = true;
               }
 
@@ -174,6 +181,43 @@ jobs:
                       }
                   } catch (Throwable ignored) {}
                   return map;
+              }
+
+              private static Map<String, List<String>> parseProfileGifts(String raw) {
+                  Map<String, List<String>> map = new HashMap<>();
+                  try {
+                      JSONObject obj = new JSONObject(raw);
+                      Iterator<String> it = obj.keys();
+                      while (it.hasNext()) {
+                          String k = norm(it.next());
+                          JSONArray arr = obj.optJSONArray(k);
+                          if (arr == null) arr = obj.optJSONArray(k.toUpperCase());
+                          if (arr != null) {
+                              List<String> list = new ArrayList<>();
+                              for (int i = 0; i < arr.length(); i++) {
+                                  String s = arr.optString(i, "");
+                                  if (!s.isEmpty()) list.add(s);
+                              }
+                              map.put(k, list);
+                          }
+                      }
+                  } catch (Throwable ignored) {}
+                  return map;
+              }
+
+              private static void saveProfileGiftsToPrefs() {
+                  try {
+                      Context ctx = getCtx();
+                      if (ctx == null) return;
+                      JSONObject all = new JSONObject();
+                      for (Map.Entry<String, List<String>> e : profileGiftsMap.entrySet()) {
+                          JSONArray arr = new JSONArray();
+                          for (String s : e.getValue()) arr.put(s);
+                          all.put(e.getKey(), arr);
+                      }
+                      ctx.getSharedPreferences(PREF_NAME, Context.MODE_PRIVATE)
+                          .edit().putString(KEY_PROFILE_GIFTS, all.toString()).apply();
+                  } catch (Throwable ignored) {}
               }
 
               public static void syncIfNeeded() {
@@ -225,6 +269,22 @@ jobs:
                                   }
                               }
                               stylesMap = merged;
+                              JSONObject pgObj = json.optJSONObject("profile_gifts_tl");
+                              if (pgObj != null) {
+                                  Map<String, List<String>> srvGifts = parseProfileGifts(pgObj.toString());
+                                  Map<String, List<String>> mergedGifts = new HashMap<>(profileGiftsMap);
+                                  for (Map.Entry<String, List<String>> e : srvGifts.entrySet()) {
+                                      List<String> cur = mergedGifts.containsKey(e.getKey())
+                                          ? new ArrayList<>(mergedGifts.get(e.getKey()))
+                                          : new ArrayList<>();
+                                      for (String b64 : e.getValue()) {
+                                          if (!cur.contains(b64)) cur.add(b64);
+                                      }
+                                      mergedGifts.put(e.getKey(), cur);
+                                  }
+                                  profileGiftsMap = mergedGifts;
+                                  saveProfileGiftsToPrefs();
+                              }
                               loadedFromPrefs = true;
 
                               Context ctx = getCtx();
@@ -518,23 +578,171 @@ jobs:
                   }).start();
               }
 
+              private static String serializeSavedGift(TL_stars.SavedStarGift saved) {
+                  try {
+                      SerializedData sd = new SerializedData();
+                      saved.serializeToStream(sd);
+                      byte[] bytes = sd.toByteArray();
+                      sd.cleanup();
+                      return Base64.encodeToString(bytes, Base64.NO_WRAP);
+                  } catch (Throwable ignored) {
+                      return "";
+                  }
+              }
+
+              private static TL_stars.SavedStarGift deserializeSavedGift(String b64) {
+                  try {
+                      byte[] bytes = Base64.decode(b64, Base64.NO_WRAP);
+                      SerializedData sd = new SerializedData(bytes);
+                      int ctor = sd.readInt32(false);
+                      TL_stars.SavedStarGift res = TL_stars.SavedStarGift.TLdeserialize(sd, ctor, false);
+                      sd.cleanup();
+                      return res;
+                  } catch (Throwable ignored) {
+                      return null;
+                  }
+              }
+
+              private static List<String> getGiftB64ListForDialog(int currentAccount, long dialogId) {
+                  ensureLoaded();
+                  List<String> out = new ArrayList<>();
+                  if (dialogId == 0) return out;
+                  String idKey = String.valueOf(Math.abs(dialogId));
+                  List<String> byId = profileGiftsMap.get(idKey);
+                  if (byId != null) {
+                      for (String s : byId) if (!out.contains(s)) out.add(s);
+                  }
+                  try {
+                      TLRPC.User u = MessagesController.getInstance(currentAccount).getUser(Math.abs(dialogId));
+                      if (u != null) {
+                          String uname = norm(u.username);
+                          if (!uname.isEmpty()) {
+                              List<String> byU = profileGiftsMap.get(uname);
+                              if (byU != null) {
+                                  for (String s : byU) if (!out.contains(s)) out.add(s);
+                              }
+                          }
+                      }
+                  } catch (Throwable ignored) {}
+                  return out;
+              }
+
+              public static int getProfileGiftsCount(int currentAccount, long dialogId) {
+                  return getGiftB64ListForDialog(currentAccount, dialogId).size();
+              }
+
+              public static TLRPC.UserFull applyToUserFullReturn(int currentAccount, long userId, TLRPC.UserFull full) {
+                  try {
+                      if (full != null) {
+                          int cnt = getProfileGiftsCount(currentAccount, userId);
+                          if (cnt > 0 && full.stargifts_count < cnt) {
+                              full.stargifts_count = cnt;
+                          }
+                      }
+                  } catch (Throwable ignored) {}
+                  return full;
+              }
+
+              public static void mergeProfileGifts(int currentAccount, long dialogId, ArrayList<TL_stars.SavedStarGift> targetList) {
+                  if (targetList == null || dialogId == 0) return;
+                  try {
+                      List<String> b64List = getGiftB64ListForDialog(currentAccount, dialogId);
+                      if (b64List.isEmpty()) return;
+                      for (int i = b64List.size() - 1; i >= 0; i--) {
+                          TL_stars.SavedStarGift sg = deserializeSavedGift(b64List.get(i));
+                          if (sg == null || sg.gift == null) continue;
+                          boolean exists = false;
+                          for (int j = 0; j < targetList.size(); j++) {
+                              TL_stars.SavedStarGift ex = targetList.get(j);
+                              if (ex != null && ex.saved_id != 0 && ex.saved_id == sg.saved_id) {
+                                  exists = true;
+                                  break;
+                              }
+                              if (ex != null && ex.gift != null && sg.gift.slug != null && !sg.gift.slug.isEmpty()
+                                  && sg.gift.slug.equals(ex.gift.slug)) {
+                                  exists = true;
+                                  break;
+                              }
+                          }
+                          if (!exists) {
+                              targetList.add(0, sg);
+                          }
+                      }
+                  } catch (Throwable ignored) {}
+              }
+
+              private static String addBoughtGiftLocally(
+                  int currentAccount,
+                  long recipientDialogId,
+                  String recipientUsername,
+                  TL_stars.StarGift gift,
+                  TLRPC.TL_textWithEntities msgObj,
+                  boolean hideMyName
+              ) {
+                  if (gift == null) return "";
+                  try {
+                      ensureLoaded();
+                      UserConfig uc = UserConfig.getInstance(currentAccount);
+                      long myId = uc != null ? uc.getClientUserId() : 0L;
+                      long targetId = recipientDialogId != 0 ? Math.abs(recipientDialogId) : Math.abs(myId);
+
+                      TL_stars.TL_savedStarGift saved = new TL_stars.TL_savedStarGift();
+                      saved.gift = gift;
+                      saved.date = (int) (System.currentTimeMillis() / 1000L);
+                      saved.unsaved = false;
+                      saved.name_hidden = hideMyName;
+                      saved.saved_id = System.currentTimeMillis();
+                      saved.msg_id = (int) (System.currentTimeMillis() % 1000000000L);
+                      saved.gift_num = gift.num;
+                      if (myId != 0 && !hideMyName) {
+                          TLRPC.TL_peerUser peer = new TLRPC.TL_peerUser();
+                          peer.user_id = Math.abs(myId);
+                          saved.from_id = peer;
+                          saved.flags |= 2;
+                      }
+                      if (msgObj != null && msgObj.text != null && !msgObj.text.isEmpty()) {
+                          saved.message = msgObj;
+                          saved.flags |= 4;
+                      }
+                      saved.flags |= 8; // msg_id / saved_id present
+
+                      String b64 = serializeSavedGift(saved);
+                      if (!b64.isEmpty()) {
+                          String idKey = String.valueOf(targetId);
+                          List<String> listId = profileGiftsMap.containsKey(idKey)
+                              ? new ArrayList<>(profileGiftsMap.get(idKey))
+                              : new ArrayList<>();
+                          listId.add(0, b64);
+                          profileGiftsMap.put(idKey, listId);
+
+                          String uKey = norm(recipientUsername);
+                          if (!uKey.isEmpty()) {
+                              List<String> listU = profileGiftsMap.containsKey(uKey)
+                                  ? new ArrayList<>(profileGiftsMap.get(uKey))
+                                  : new ArrayList<>();
+                              listU.add(0, b64);
+                              profileGiftsMap.put(uKey, listU);
+                          }
+                          saveProfileGiftsToPrefs();
+                      }
+                      return b64;
+                  } catch (Throwable ignored) {
+                      return "";
+                  }
+              }
+
               public static void spendStarsForNativeGift(
                   final int currentAccount,
                   final long cost,
-                  final String title,
-                  final String slug,
-                  final int num,
+                  final TL_stars.StarGift giftObj,
                   final boolean isCollectible,
                   final long recipientDialogId,
-                  final String message,
+                  final TLRPC.TL_textWithEntities msgObj,
+                  final boolean hideMyName,
                   final org.telegram.messenger.Utilities.Callback2<Boolean, String> whenDone
               ) {
                   ensureLoaded();
-                  if (cost <= 0) {
-                      AndroidUtilities.runOnUIThread(() -> { if (whenDone != null) whenDone.run(true, null); });
-                      return;
-                  }
-                  if (starsBalance < cost) {
+                  if (cost > starsBalance) {
                       AndroidUtilities.runOnUIThread(() -> { if (whenDone != null) whenDone.run(false, "STARS_NEEDED"); });
                       return;
                   }
@@ -542,33 +750,44 @@ jobs:
                   final TLRPC.User me = uc != null ? uc.getCurrentUser() : null;
                   final String fromUser = me != null ? norm(me.username) : "";
                   final String fromId = me != null && me.id != 0 ? String.valueOf(Math.abs(me.id)) : "";
+                  final long effectiveTargetId = recipientDialogId != 0 ? Math.abs(recipientDialogId) : (me != null ? Math.abs(me.id) : 0L);
+
                   String toUser = fromUser.isEmpty() ? fromId : fromUser;
                   try {
-                      if (recipientDialogId > 0) {
-                          TLRPC.User rec = MessagesController.getInstance(currentAccount).getUser(recipientDialogId);
+                      if (effectiveTargetId > 0) {
+                          TLRPC.User rec = MessagesController.getInstance(currentAccount).getUser(effectiveTargetId);
                           if (rec != null) {
                               String ru = norm(rec.username);
-                              toUser = !ru.isEmpty() ? ru : String.valueOf(Math.abs(rec.id));
-                          } else {
-                              toUser = String.valueOf(Math.abs(recipientDialogId));
+                              if (!ru.isEmpty()) toUser = ru;
                           }
                       }
                   } catch (Throwable ignored) {}
                   final String finalTo = toUser;
+                  final String finalToId = effectiveTargetId > 0 ? String.valueOf(effectiveTargetId) : "";
+                  final String title = (giftObj != null && giftObj.title != null && !giftObj.title.isEmpty())
+                      ? giftObj.title : (isCollectible ? "Linvogram Collectible" : "Linvogram Gift");
+                  final String slug = (giftObj != null && giftObj.slug != null) ? giftObj.slug : (giftObj != null ? String.valueOf(giftObj.id) : "");
+                  final int num = giftObj != null ? giftObj.num : 0;
+                  final String message = (msgObj != null && msgObj.text != null) ? msgObj.text : "";
 
                   new Thread(() -> {
                       HttpURLConnection conn = null;
                       try {
+                          // Prepare serialized SavedStarGift so it's stored on backend AND appears on profile!
+                          final String tlB64 = addBoughtGiftLocally(currentAccount, effectiveTargetId, finalTo, giftObj, msgObj, hideMyName);
+
                           String payload = new JSONObject()
                               .put("from_user", fromUser)
                               .put("from_id", fromId)
                               .put("to_user", finalTo)
+                              .put("to_id", finalToId)
                               .put("amount", cost)
-                              .put("title", title != null ? title : "Linvogram Gift")
-                              .put("slug", slug != null ? slug : "")
+                              .put("title", title)
+                              .put("slug", slug)
                               .put("num", num)
                               .put("is_collectible", isCollectible)
-                              .put("message", message != null ? message : "")
+                              .put("message", message)
+                              .put("tl_b64", tlB64)
                               .toString();
 
                           conn = (HttpURLConnection) new URL(BACKEND_URL + "/api/stars/spend").openConnection();
@@ -597,7 +816,19 @@ jobs:
                               }
                               AndroidUtilities.runOnUIThread(() -> {
                                   try {
+                                      // Immediately refresh Stars balance, Profile Gifts tab & UserFull count!
                                       NotificationCenter.getInstance(currentAccount).postNotificationName(NotificationCenter.starBalanceUpdated);
+                                      org.telegram.ui.Stars.StarsController sc = org.telegram.ui.Stars.StarsController.getInstance(currentAccount);
+                                      if (sc != null && effectiveTargetId > 0) {
+                                          org.telegram.ui.Stars.StarsController.GiftsList gl = sc.getProfileGiftsList(effectiveTargetId, true);
+                                          if (gl != null) gl.notifyUpdate();
+                                      }
+                                      TLRPC.UserFull uf = MessagesController.getInstance(currentAccount).getUserFull(effectiveTargetId);
+                                      if (uf != null) {
+                                          int cnt = getProfileGiftsCount(currentAccount, effectiveTargetId);
+                                          if (uf.stargifts_count < cnt) uf.stargifts_count = cnt;
+                                          NotificationCenter.getInstance(currentAccount).postNotificationName(NotificationCenter.userInfoDidLoad, effectiveTargetId, uf);
+                                      }
                                   } catch (Throwable ignored) {}
                                   if (whenDone != null) whenDone.run(true, null);
                               });
@@ -878,6 +1109,15 @@ jobs:
               "LinvogramRemote.applyToChat(chat);"
           )
           assert u_ok, "MessagesController.putUser not matched"
+          m_uf = re.search(r'^([ \t]*)public\s+TLRPC\.UserFull\s+getUserFull\(\s*long\s+(\w+)\s*\)\s*\{', mtext, re.MULTILINE)
+          if m_uf:
+              ufi, ufvar = m_uf.group(1), m_uf.group(2)
+              uf_repl = (
+                  f"{ufi}public TLRPC.UserFull getUserFull(long {ufvar}) {{ return LinvogramRemote.applyToUserFullReturn(currentAccount, {ufvar}, getUserFull_lgorig({ufvar})); }}\n"
+                  f"{ufi}public TLRPC.UserFull getUserFull_lgorig(long {ufvar}) {{"
+              )
+              mtext = mtext[:m_uf.start()] + uf_repl + mtext[m_uf.end():]
+              print("Patched MessagesController.getUserFull(long) -> Profile Gifts tab count!")
           mc.write_text(mtext, encoding="utf-8")
           print(f"Patched MessagesController: getUser=True, putUser={u_ok}, putUsers={us_ok}, putChat={c_ok}")
 
@@ -1161,10 +1401,7 @@ jobs:
               f"{bi2}public void buyStarGift(TL_stars.StarGift {b_gift}, boolean {b_anon}, boolean {b_upg}, long {b_did}, TLRPC.TL_textWithEntities {b_txt}, Utilities.Callback2<Boolean, String> {b_cb}) {{\n"
               f"{bi2}    if (getInstance(currentAccount, false) == this && {b_gift} != null) {{\n"
               f"{bi2}        long lgCost = {b_gift}.stars + ({b_upg} ? {b_gift}.upgrade_stars : 0L);\n"
-              f"{bi2}        String lgTitle = ({b_gift}.title != null && !{b_gift}.title.isEmpty()) ? {b_gift}.title : \"Linvogram Gift\";\n"
-              f"{bi2}        String lgSlug = {b_gift}.slug != null ? {b_gift}.slug : String.valueOf({b_gift}.id);\n"
-              f"{bi2}        String lgMsg = ({b_txt} != null && {b_txt}.text != null) ? {b_txt}.text : \"\";\n"
-              f"{bi2}        org.telegram.messenger.LinvogramRemote.spendStarsForNativeGift(currentAccount, lgCost, lgTitle, lgSlug, {b_gift}.num, {b_upg}, {b_did}, lgMsg, {b_cb});\n"
+              f"{bi2}        org.telegram.messenger.LinvogramRemote.spendStarsForNativeGift(currentAccount, lgCost, {b_gift}, {b_upg}, {b_did}, {b_txt}, {b_anon}, {b_cb});\n"
               f"{bi2}        return;\n"
               f"{bi2}    }}\n"
               f"{bi2}    buyStarGift_lgorig({b_gift}, {b_anon}, {b_upg}, {b_did}, {b_txt}, {b_cb});\n"
@@ -1190,10 +1427,7 @@ jobs:
               f"{ri2}                for (TL_stars.StarsAmount sa : {r_gift}.resell_amount) {{ if (sa != null && sa.amount > 0) {{ lgCost = sa.amount; break; }} }}\n"
               f"{ri2}            }}\n"
               f"{ri2}        }} catch (Throwable ignored) {{}}\n"
-              f"{ri2}        String lgTitle = ({r_gift}.title != null && !{r_gift}.title.isEmpty()) ? {r_gift}.title : \"Linvogram Collectible\";\n"
-              f"{ri2}        String lgSlug = {r_gift}.slug != null ? {r_gift}.slug : String.valueOf({r_gift}.id);\n"
-              f"{ri2}        String lgMsg = ({r_msg} != null && {r_msg}.text != null) ? {r_msg}.text : \"\";\n"
-              f"{ri2}        org.telegram.messenger.LinvogramRemote.spendStarsForNativeGift(currentAccount, lgCost, lgTitle, lgSlug, {r_gift}.num, true, {r_did}, lgMsg, {r_cb});\n"
+              f"{ri2}        org.telegram.messenger.LinvogramRemote.spendStarsForNativeGift(currentAccount, lgCost, {r_gift}, true, {r_did}, {r_msg}, {r_hide}, {r_cb});\n"
               f"{ri2}        return;\n"
               f"{ri2}    }}\n"
               f"{ri2}    buyResellingGift_lgorig({r_form}, {r_gift}, {r_did}, {r_msg}, {r_hide}, {r_cb});\n"
@@ -1202,6 +1436,17 @@ jobs:
           )
           sct = sct[:m_brg.start()] + brg_repl + sct[m_brg.end():]
           print("Hooked StarsController.buyResellingGift -> native Linvogram Collectible purchase!")
+
+          # Hook GiftsList constructor & notifyUpdate() so bought Linvogram Gifts & Collectibles render natively on Profile!
+          m_glc = re.search(r'(public\s+GiftsList\s*\(\s*int\s+currentAccount\s*,\s*long\s+dialogId\s*,\s*boolean\s+load\s*\)\s*\{\s*this\.currentAccount\s*=\s*currentAccount;\s*this\.dialogId\s*=\s*dialogId;)', sct)
+          assert m_glc is not None, "GiftsList constructor not found"
+          sct = sct[:m_glc.end()] + "\n            org.telegram.messenger.LinvogramRemote.mergeProfileGifts(currentAccount, dialogId, gifts);\n            totalCount = Math.max(totalCount, gifts.size());" + sct[m_glc.end():]
+
+          m_gln = re.search(r'(public\s+void\s+notifyUpdate\s*\(\s*\)\s*\{)', sct[m_glc.end():])
+          assert m_gln is not None, "GiftsList.notifyUpdate() not found"
+          gln_abs_end = m_glc.end() + m_gln.end()
+          sct = sct[:gln_abs_end] + "\n            org.telegram.messenger.LinvogramRemote.mergeProfileGifts(currentAccount, dialogId, gifts);\n            totalCount = Math.max(totalCount, gifts.size());" + sct[gln_abs_end:]
+          print("Hooked StarsController.GiftsList -> bought Gifts & Collectibles now appear on Profile!")
 
           sc.write_text(sct, encoding="utf-8")
           print("Patched StarsController.java -> native Linvogram Stars balance!")
