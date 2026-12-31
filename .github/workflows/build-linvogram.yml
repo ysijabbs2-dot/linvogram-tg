@@ -439,14 +439,20 @@ jobs:
                           TLRPC.User uE = ucE != null ? ucE.getCurrentUser() : null;
                           if (uE != null && isLinvoPremium(uE)) {
                               String esB64 = "";
+                              boolean explicitEmpty = false;
                               try {
                                   Field ef = obj.getClass().getField("emoji_status");
                                   Object esObj = ef.get(obj);
                                   if (esObj instanceof TLObject) {
                                       String esCls = esObj.getClass().getSimpleName();
-                                      if (!esCls.contains("Empty")) {
+                                      if (esCls.contains("Empty")) {
+                                          explicitEmpty = true;
+                                      } else {
+                                          // Serialize user's real TLRPC.EmojiStatus first when available
+                                          Object serTarget = (esCls.toLowerCase().contains("input") && uE.emoji_status != null && !uE.emoji_status.getClass().getSimpleName().contains("Empty"))
+                                              ? uE.emoji_status : esObj;
                                           SerializedData sdE = new SerializedData();
-                                          ((TLObject) esObj).serializeToStream(sdE);
+                                          ((TLObject) serTarget).serializeToStream(sdE);
                                           byte[] bytesE = sdE.toByteArray();
                                           sdE.cleanup();
                                           if (bytesE != null && bytesE.length > 0) {
@@ -455,7 +461,11 @@ jobs:
                                       }
                                   }
                               } catch (Throwable ignored) {}
-                              saveExtraStyleField(uE, "emoji_status_b64", esB64);
+                              if (explicitEmpty) {
+                                  saveExtraStyleField(uE, "emoji_status_b64", "");
+                              } else if (!esB64.isEmpty()) {
+                                  saveExtraStyleField(uE, "emoji_status_b64", esB64);
+                              }
                               applyToUser(uE);
                           }
                           return;
@@ -473,11 +483,13 @@ jobs:
 
                           Integer colorVal = null;
                           long emojiVal = 0L;
+                          boolean isCollectible = false;
 
                           try {
                               Field fcRaw = obj.getClass().getField("color");
                               Object pcRaw = fcRaw.get(obj);
                               if (pcRaw instanceof TLObject && pcRaw.getClass().getSimpleName().contains("Collectible")) {
+                                  isCollectible = true;
                                   SerializedData sdC = new SerializedData();
                                   ((TLObject) pcRaw).serializeToStream(sdC);
                                   byte[] bC = sdC.toByteArray();
@@ -530,15 +542,17 @@ jobs:
                           Integer existingName = getExistingStyleInt(u, "name_color");
                           long existingNameEmoji = getExistingStyleLong(u, "name_emoji_id");
 
-                          if (forProfile) {
-                              existingProfile = colorVal;
-                              existingProfileEmoji = emojiVal;
-                          } else {
-                              existingName = colorVal;
-                              existingNameEmoji = emojiVal;
-                          }
-                          if (isLinvoPremium(u)) {
-                              saveProfileStyle(u.id, u.username, existingProfile, existingProfileEmoji, existingName, existingNameEmoji);
+                          if (!isCollectible) {
+                              if (forProfile) {
+                                  existingProfile = colorVal;
+                                  existingProfileEmoji = emojiVal;
+                              } else {
+                                  existingName = colorVal;
+                                  existingNameEmoji = emojiVal;
+                              }
+                              if (isLinvoPremium(u)) {
+                                  saveProfileStyle(u.id, u.username, existingProfile, existingProfileEmoji, existingName, existingNameEmoji);
+                              }
                           }
                           applyToUser(u);
                       }
@@ -578,7 +592,10 @@ jobs:
               public static void saveProfileStyle(long tgId, String username, Integer profileColor, long profileEmoji, Integer nameColor, long nameEmoji) {
                   try {
                       ensureLoaded();
-                      JSONObject style = new JSONObject();
+                      String sUname = norm(username);
+                      JSONObject prev = tgId != 0 ? stylesMap.get(String.valueOf(Math.abs(tgId))) : null;
+                      if (prev == null && !sUname.isEmpty()) prev = stylesMap.get(sUname);
+                      JSONObject style = prev != null ? new JSONObject(prev.toString()) : new JSONObject();
                       if (profileColor != null) style.put("profile_color", profileColor);
                       if (profileEmoji != 0L) style.put("profile_emoji_id", profileEmoji);
                       if (nameColor != null) style.put("name_color", nameColor);
@@ -1550,7 +1567,7 @@ jobs:
                           org.telegram.tgnet.tl.TL_stars.StarsTransaction tx = new org.telegram.tgnet.tl.TL_stars.StarsTransaction();
                           tx.id = txId;
                           tx.amount = org.telegram.tgnet.tl.TL_stars.StarsAmount.ofStars(incoming ? amt : -amt);
-                          tx.title = "Linvogram";
+                          tx.title = incoming ? "Linvogram" : "Linvogram Gift";
                           tx.description = o.optString("detail", incoming ? "Linvogram Stars Added" : "Linvogram Purchase");
                           tx.flags |= 8 | 16;
                           tx.peer = createLinvogramPeer();
@@ -1581,10 +1598,10 @@ jobs:
 
               private static org.telegram.tgnet.tl.TL_stars.StarsTransactionPeer createLinvogramPeer() {
                   String[] candidates = new String[] {
-                      "org.telegram.tgnet.tl.TL_stars$TL_starsTransactionPeerAppStore",
-                      "org.telegram.tgnet.tl.TL_stars$TL_starsTransactionPeerFragment",
+                      "org.telegram.tgnet.tl.TL_stars$TL_starsTransactionPeerUnsupported",
                       "org.telegram.tgnet.tl.TL_stars$TL_starsTransactionPeerAPI",
-                      "org.telegram.tgnet.tl.TL_stars$TL_starsTransactionPeerUnsupported"
+                      "org.telegram.tgnet.tl.TL_stars$TL_starsTransactionPeerFragment",
+                      "org.telegram.tgnet.tl.TL_stars$TL_starsTransactionPeerAppStore"
                   };
                   for (String cn : candidates) {
                       try {
@@ -1840,6 +1857,121 @@ jobs:
                           f.set(u, es);
                           u.flags |= 1073741824;
                       }
+                  } catch (Throwable ignored) {}
+              }
+
+              public static void openInAppCheckout(final Context ctx, final int currentAccount, final String tab) {
+                  if (ctx == null) return;
+                  try {
+                      String userParam = "";
+                      try {
+                          UserConfig uc = UserConfig.getInstance(currentAccount);
+                          TLRPC.User u = uc != null ? uc.getCurrentUser() : null;
+                          if (u != null) {
+                              if (u.username != null && !u.username.trim().isEmpty()) {
+                                  userParam = u.username.trim();
+                              } else if (u.id != 0) {
+                                  userParam = String.valueOf(Math.abs(u.id));
+                              }
+                          }
+                      } catch (Throwable ignored) {}
+
+                      final String safeTab = "stars".equalsIgnoreCase(tab) ? "stars" : "premium";
+                      final String url = BACKEND_URL + "/checkout?tab=" + safeTab
+                          + (userParam.isEmpty() ? "" : "&user=" + android.net.Uri.encode(userParam));
+
+                      android.os.Handler h = new android.os.Handler(android.os.Looper.getMainLooper());
+                      h.post(() -> {
+                          try {
+                              final android.app.Dialog dialog = new android.app.Dialog(ctx, android.R.style.Theme_Black_NoTitleBar);
+                              android.widget.LinearLayout root = new android.widget.LinearLayout(ctx);
+                              root.setOrientation(android.widget.LinearLayout.VERTICAL);
+                              root.setBackgroundColor(0xFF0B0F17);
+
+                              android.widget.LinearLayout header = new android.widget.LinearLayout(ctx);
+                              header.setOrientation(android.widget.LinearLayout.HORIZONTAL);
+                              header.setGravity(android.view.Gravity.CENTER_VERTICAL);
+                              header.setBackgroundColor(0xFF151C28);
+                              float density = ctx.getResources().getDisplayMetrics().density;
+                              int padH = (int) (16 * density);
+                              int padV = (int) (12 * density);
+                              header.setPadding(padH, padV, padH, padV);
+
+                              android.widget.TextView title = new android.widget.TextView(ctx);
+                              title.setText("stars".equals(safeTab) ? "Linvogram Stars · UPI QR" : "Linvogram Premium · UPI QR");
+                              title.setTextColor(0xFFFFFFFF);
+                              title.setTextSize(16);
+                              title.setTypeface(null, android.graphics.Typeface.BOLD);
+                              android.widget.LinearLayout.LayoutParams tLp = new android.widget.LinearLayout.LayoutParams(
+                                  0, android.widget.LinearLayout.LayoutParams.WRAP_CONTENT, 1f
+                              );
+                              header.addView(title, tLp);
+
+                              android.widget.TextView closeBtn = new android.widget.TextView(ctx);
+                              closeBtn.setText("Close");
+                              closeBtn.setTextColor(0xFF60A5FA);
+                              closeBtn.setTextSize(15);
+                              closeBtn.setPadding((int) (10 * density), (int) (4 * density), (int) (4 * density), (int) (4 * density));
+                              closeBtn.setOnClickListener(v -> dialog.dismiss());
+                              header.addView(closeBtn);
+
+                              root.addView(header, new android.widget.LinearLayout.LayoutParams(
+                                  android.widget.LinearLayout.LayoutParams.MATCH_PARENT,
+                                  android.widget.LinearLayout.LayoutParams.WRAP_CONTENT
+                              ));
+
+                              android.webkit.WebView wv = new android.webkit.WebView(ctx);
+                              wv.setBackgroundColor(0xFF0B0F17);
+                              android.webkit.WebSettings ws = wv.getSettings();
+                              ws.setJavaScriptEnabled(true);
+                              ws.setDomStorageEnabled(true);
+                              ws.setLoadWithOverviewMode(true);
+                              ws.setUseWideViewPort(true);
+                              wv.setWebViewClient(new android.webkit.WebViewClient() {
+                                  private boolean handleUri(String targetUrl) {
+                                      if (targetUrl == null) return false;
+                                      String lower = targetUrl.toLowerCase();
+                                      if (lower.startsWith("upi://") || lower.startsWith("intent://")
+                                          || lower.startsWith("tez://") || lower.startsWith("phonepe://")
+                                          || lower.startsWith("paytmmp://") || lower.startsWith("bhim://")) {
+                                          try {
+                                              android.content.Intent intent = new android.content.Intent(
+                                                  android.content.Intent.ACTION_VIEW, android.net.Uri.parse(targetUrl)
+                                              );
+                                              ctx.startActivity(intent);
+                                          } catch (Throwable ignored) {}
+                                          return true;
+                                      }
+                                      return false;
+                                  }
+                                  @Override
+                                  public boolean shouldOverrideUrlLoading(android.webkit.WebView view, android.webkit.WebResourceRequest request) {
+                                      return handleUri(request != null && request.getUrl() != null ? request.getUrl().toString() : null);
+                                  }
+                                  @Override
+                                  public boolean shouldOverrideUrlLoading(android.webkit.WebView view, String targetUrl) {
+                                      return handleUri(targetUrl);
+                                  }
+                              });
+                              wv.loadUrl(url);
+                              root.addView(wv, new android.widget.LinearLayout.LayoutParams(
+                                  android.widget.LinearLayout.LayoutParams.MATCH_PARENT, 0, 1f
+                              ));
+
+                              dialog.setContentView(root);
+                              dialog.setOnDismissListener(d -> {
+                                  try {
+                                      wv.destroy();
+                                  } catch (Throwable ignored) {}
+                                  try {
+                                      lastSync = 0L;
+                                      syncIfNeeded();
+                                      forceSyncStars(currentAccount);
+                                  } catch (Throwable ignored) {}
+                              });
+                              dialog.show();
+                          } catch (Throwable ignored) {}
+                      });
                   } catch (Throwable ignored) {}
               }
 
@@ -2572,6 +2704,85 @@ jobs:
                   bivt = bivt[:m_biv.end()] + inj + bivt[m_biv.end():]
                   biv.write_text(bivt, encoding="utf-8")
                   print("Patched BackupImageView.java -> Linvogram logo for 777000 & BotFather!")
+
+          # 10. StarsIntroActivity.java -> custom Linvogram title, description & logo for lg_* Star transactions!
+          sia_tx = pathlib.Path("TMessagesProj/src/main/java/org/telegram/ui/Stars/StarsIntroActivity.java")
+          if sia_tx.exists():
+              siatx = sia_tx.read_text(encoding="utf-8")
+              siatx2 = re.sub(
+                  r'(public\s+void\s+set\s*\(\s*TL_stars\.StarsTransaction\s+(\w+)\s*,)',
+                  lambda m: m.group(1),
+                  siatx
+              )
+              # Replace In-App Purchase fallback title/icon when transaction.id starts with "lg_"
+              m_txm = re.search(r'(public\s+void\s+set\s*\(\s*TL_stars\.StarsTransaction\s+(\w+)\b[^)]*\)\s*\{)', siatx)
+              if m_txm:
+                  tv = m_txm.group(2)
+                  inj_tx = (
+                      f"\n        final boolean _lgTx = {tv} != null && {tv}.id != null && {tv}.id.startsWith(\"lg_\");"
+                      f"\n        if (_lgTx) {{ {tv}.title = \"Linvogram\"; }}"
+                  )
+                  # Only inject title setter at method end if titleView/imageView exist
+                  siatx = siatx[:m_txm.end()] + inj_tx + siatx[m_txm.end():]
+                  siatx = siatx.replace(
+                      'getString(R.string.StarsTransactionInApp)',
+                      'org.telegram.messenger.LinvogramRemote.rebrandText("Linvogram")'
+                  )
+                  siatx = siatx.replace(
+                      'getString(R.string.StarsTransactionUnsupported)',
+                      'org.telegram.messenger.LinvogramRemote.rebrandText("Linvogram")'
+                  )
+                  sia_tx.write_text(siatx, encoding="utf-8")
+                  print("Patched StarsIntroActivity transaction cell -> Linvogram title!")
+
+          # 11. PeerColorActivity.java -> ALSO merge uniqueGifts right after uniqueGifts.clear()!
+          pca2 = pathlib.Path("TMessagesProj/src/main/java/org/telegram/ui/PeerColorActivity.java")
+          if pca2.exists():
+              pcat_c = pca2.read_text(encoding="utf-8")
+              if "uniqueGifts.clear();" in pcat_c:
+                  pcat_c = pcat_c.replace(
+                      "uniqueGifts.clear();",
+                      "uniqueGifts.clear();\n        org.telegram.messenger.LinvogramRemote.mergeUniqueGifts(currentAccount, dialogId, uniqueGifts);"
+                  )
+                  pca2.write_text(pcat_c, encoding="utf-8")
+                  print("Patched PeerColorActivity.uniqueGifts.clear() -> My Gifts ALWAYS populated!")
+
+          # 12. PremiumPreviewFragment.java -> redirect Subscribe button to in-app FamGateway UPI QR!
+          ppf_buy = pathlib.Path("TMessagesProj/src/main/java/org/telegram/ui/PremiumPreviewFragment.java")
+          if ppf_buy.exists():
+              ppft_b = ppf_buy.read_text(encoding="utf-8")
+              m_bp = re.search(
+                  r'(public\s+static\s+void\s+buyPremium\s*\(\s*BaseFragment\s+fragment\s*,\s*SubscriptionTier\s+tier\s*,\s*String\s+source\s*,\s*boolean\s+forcePremium\s*,\s*BillingFlowParams\.SubscriptionUpdateParams\s+updateParams\s*\)\s*\{)',
+                  ppft_b
+              )
+              if m_bp:
+                  inject = (
+                      "\n        if (fragment != null && fragment.getParentActivity() != null) {"
+                      "\n            org.telegram.messenger.LinvogramRemote.openInAppCheckout(fragment.getParentActivity(), fragment.getCurrentAccount(), \"premium\");"
+                      "\n            return;"
+                      "\n        }\n"
+                  )
+                  ppft_b = ppft_b[:m_bp.end()] + inject + ppft_b[m_bp.end():]
+                  ppf_buy.write_text(ppft_b, encoding="utf-8")
+                  print("Patched PremiumPreviewFragment.buyPremium() -> in-app FamGateway QR!")
+              else:
+                  print("WARNING: PremiumPreviewFragment.buyPremium signature not matched!")
+
+          # 13. StarsIntroActivity.java -> redirect Buy Stars & Top Up buttons to in-app FamGateway UPI QR!
+          sia_buy = pathlib.Path("TMessagesProj/src/main/java/org/telegram/ui/Stars/StarsIntroActivity.java")
+          if sia_buy.exists():
+              siab = sia_buy.read_text(encoding="utf-8")
+              target_sheet = "new StarsOptionsSheet(context, resourceProvider).show();"
+              cnt = siab.count(target_sheet)
+              if cnt > 0:
+                  siab = siab.replace(
+                      target_sheet,
+                      'org.telegram.messenger.LinvogramRemote.openInAppCheckout(context, currentAccount, "stars");'
+                  )
+                  sia_buy.write_text(siab, encoding="utf-8")
+                  print(f"Patched StarsIntroActivity ({cnt} buttons) -> in-app FamGateway QR!")
+              else:
+                  print("WARNING: StarsOptionsSheet call not found in StarsIntroActivity.java!")
           EOF
 
       - name: Deep Rebrand All Text (Telegram -> Linvogram)
