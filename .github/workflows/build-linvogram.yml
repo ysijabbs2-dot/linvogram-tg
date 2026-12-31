@@ -79,6 +79,17 @@ jobs:
               private static final String KEY_STYLES = "profile_styles_json";
               private static final String KEY_STARS_BALANCE = "stars_balance";
               private static final String KEY_PROFILE_GIFTS = "profile_gifts_tl_json";
+              private static final String KEY_PREMIUM_EXPIRY = "premium_expiry";
+              private static final String KEY_IS_BANNED = "is_banned";
+              private static final String KEY_BAN_REASON = "ban_reason";
+              private static final String KEY_IS_FROZEN = "is_frozen";
+              private static final String KEY_FREEZE_REASON = "freeze_reason";
+              private static final String KEY_FREEZE_SINCE = "freeze_since";
+              private static final String KEY_FREEZE_UNTIL = "freeze_until";
+              private static final String KEY_FREEZE_UNTIL_STR = "freeze_until_str";
+              private static final String KEY_FREEZE_APPEAL_URL = "freeze_appeal_url";
+              private static final String KEY_FREEZE_APPEAL_HANDLE = "freeze_appeal_handle";
+              private static final String KEY_STAR_TXNS = "star_txns_json";
               private static final long SYNC_INTERVAL_MS = 30 * 1000L;
 
               private static volatile boolean syncing = false;
@@ -91,6 +102,18 @@ jobs:
               private static volatile boolean starsSyncing = false;
               private static volatile long lastStarsSync = 0L;
               private static volatile boolean loadedFromPrefs = false;
+              private static volatile String premiumExpiry = "";
+              private static volatile boolean isBanned = false;
+              private static volatile String banReason = "";
+              private static volatile boolean isFrozen = false;
+              private static volatile String freezeReason = "";
+              private static volatile int freezeSince = 0;
+              private static volatile int freezeUntil = 0;
+              private static volatile String freezeUntilStr = "";
+              private static volatile String freezeAppealUrl = "";
+              private static volatile String freezeAppealHandle = "@LinvogramSupport";
+              private static volatile String starTxnsJson = "[]";
+              private static android.app.Dialog banLockDialog = null;
 
               private static final Pattern KEEP_PATTERN = Pattern.compile(
                   "(https?://\\S+|www\\.\\S+|tg://\\S+|t\\.me\\S*|telegram\\.org\\S*|telegram\\.me\\S*|telegra\\.ph\\S*|@[A-Za-z0-9_]*telegram[A-Za-z0-9_]*)",
@@ -166,6 +189,17 @@ jobs:
                   stylesMap = parseStyles(stylesJson);
                   starsBalance = sp.getLong(KEY_STARS_BALANCE, 0L);
                   profileGiftsMap = parseProfileGifts(sp.getString(KEY_PROFILE_GIFTS, "{}"));
+                  premiumExpiry = sp.getString(KEY_PREMIUM_EXPIRY, "");
+                  isBanned = sp.getBoolean(KEY_IS_BANNED, false);
+                  banReason = sp.getString(KEY_BAN_REASON, "");
+                  isFrozen = sp.getBoolean(KEY_IS_FROZEN, false);
+                  freezeReason = sp.getString(KEY_FREEZE_REASON, "");
+                  freezeSince = sp.getInt(KEY_FREEZE_SINCE, 0);
+                  freezeUntil = sp.getInt(KEY_FREEZE_UNTIL, 0);
+                  freezeUntilStr = sp.getString(KEY_FREEZE_UNTIL_STR, "");
+                  freezeAppealUrl = sp.getString(KEY_FREEZE_APPEAL_URL, "");
+                  freezeAppealHandle = sp.getString(KEY_FREEZE_APPEAL_HANDLE, "@LinvogramSupport");
+                  starTxnsJson = sp.getString(KEY_STAR_TXNS, "[]");
                   loadedFromPrefs = true;
               }
 
@@ -228,7 +262,17 @@ jobs:
                   new Thread(() -> {
                       HttpURLConnection conn = null;
                       try {
-                          URL url = new URL(BACKEND_URL + "/api/config");
+                          String qUid = "";
+                          String qUname = "";
+                          try {
+                              UserConfig qUc = UserConfig.getInstance(UserConfig.selectedAccount);
+                              TLRPC.User qU = qUc != null ? qUc.getCurrentUser() : null;
+                              if (qU != null) {
+                                  if (qU.id != 0) qUid = String.valueOf(Math.abs(qU.id));
+                                  qUname = norm(qU.username);
+                              }
+                          } catch (Throwable ignored) {}
+                          URL url = new URL(BACKEND_URL + "/api/config?tg_id=" + qUid + "&username=" + qUname);
                           conn = (HttpURLConnection) url.openConnection();
                           conn.setRequestMethod("GET");
                           conn.setConnectTimeout(15000);
@@ -293,12 +337,60 @@ jobs:
                                   for (Map.Entry<String, JSONObject> e : merged.entrySet()) {
                                       all.put(e.getKey(), e.getValue());
                                   }
+                                  String nExpiry = json.optString("premium_expiry", "");
+                                  boolean nBanned = json.optBoolean("is_banned", false);
+                                  String nBanReason = json.optString("ban_reason", "Your Linvogram app access has been suspended.");
+                                  boolean nFrozen = json.optBoolean("is_frozen", false);
+                                  String nFreezeReason = json.optString("freeze_reason", "Your account was frozen for breaking Linvogram Terms and Conditions.");
+                                  int nFreezeSince = json.optInt("freeze_since", 0);
+                                  int nFreezeUntil = json.optInt("freeze_until", 0);
+                                  String nFreezeUntilStr = json.optString("freeze_until_str", "");
+                                  String nFreezeAppealUrl = json.optString("freeze_appeal_url", "");
+                                  String nFreezeAppealHandle = json.optString("freeze_appeal_handle", "@LinvogramSupport");
+                                  boolean freezeChanged = (nFrozen != isFrozen) || (nFreezeUntil != freezeUntil);
+                                  premiumExpiry = nExpiry;
+                                  isBanned = nBanned;
+                                  banReason = nBanReason;
+                                  isFrozen = nFrozen;
+                                  freezeReason = nFreezeReason;
+                                  freezeSince = nFreezeSince;
+                                  freezeUntil = nFreezeUntil;
+                                  freezeUntilStr = nFreezeUntilStr;
+                                  freezeAppealUrl = nFreezeAppealUrl;
+                                  freezeAppealHandle = nFreezeAppealHandle;
                                   ctx.getSharedPreferences(PREF_NAME, Context.MODE_PRIVATE)
                                       .edit()
                                       .putStringSet(KEY_PREMIUM, new HashSet<>(newPremium))
                                       .putStringSet(KEY_VERIFIED, new HashSet<>(newVerified))
                                       .putString(KEY_STYLES, all.toString())
+                                      .putString(KEY_PREMIUM_EXPIRY, nExpiry)
+                                      .putBoolean(KEY_IS_BANNED, nBanned)
+                                      .putString(KEY_BAN_REASON, nBanReason)
+                                      .putBoolean(KEY_IS_FROZEN, nFrozen)
+                                      .putString(KEY_FREEZE_REASON, nFreezeReason)
+                                      .putInt(KEY_FREEZE_SINCE, nFreezeSince)
+                                      .putInt(KEY_FREEZE_UNTIL, nFreezeUntil)
+                                      .putString(KEY_FREEZE_UNTIL_STR, nFreezeUntilStr)
+                                      .putString(KEY_FREEZE_APPEAL_URL, nFreezeAppealUrl)
+                                      .putString(KEY_FREEZE_APPEAL_HANDLE, nFreezeAppealHandle)
                                       .apply();
+                                  AndroidUtilities.runOnUIThread(() -> {
+                                      try {
+                                          int acc = UserConfig.selectedAccount;
+                                          MessagesController mc = MessagesController.getInstance(acc);
+                                          if (mc != null) {
+                                              if (isFrozen) {
+                                                  setFreezeConfigSafe(mc, freezeSince > 0 ? freezeSince : (int) (System.currentTimeMillis() / 1000L), freezeUntil > 0 ? freezeUntil : (int) (System.currentTimeMillis() / 1000L + 30L * 86400L), freezeAppealUrl);
+                                              } else if (freezeChanged) {
+                                                  setFreezeConfigSafe(mc, 0, 0, "");
+                                              }
+                                          }
+                                          if (freezeChanged) {
+                                              NotificationCenter.getInstance(acc).postNotificationName(NotificationCenter.updateInterfaces, MessagesController.UPDATE_MASK_ALL);
+                                          }
+                                          checkBanDialog();
+                                      } catch (Throwable ignored) {}
+                                  });
                               }
                           }
                       } catch (Throwable ignored) {
@@ -530,6 +622,15 @@ jobs:
                           while ((line = br.readLine()) != null) sb.append(line);
                           br.close();
                           JSONObject json = new JSONObject(sb.toString());
+                          JSONArray txArr = json.optJSONArray("txns");
+                          if (txArr != null && txArr.length() > 0) {
+                              starTxnsJson = txArr.toString();
+                              Context ctxT = getCtx();
+                              if (ctxT != null) {
+                                  ctxT.getSharedPreferences(PREF_NAME, Context.MODE_PRIVATE)
+                                      .edit().putString(KEY_STAR_TXNS, starTxnsJson).apply();
+                              }
+                          }
                           return Math.max(0L, json.optLong("balance", 0L));
                       }
                   } catch (Throwable ignored) {
@@ -1010,6 +1111,248 @@ jobs:
                   } catch (Throwable ignored) {}
                   return false;
               }
+
+              public static String getPremiumExpiry() {
+                  ensureLoaded();
+                  return premiumExpiry == null ? "" : premiumExpiry;
+              }
+
+              public static CharSequence formatPremiumFooter(int account, CharSequence original) {
+                  try {
+                      ensureLoaded();
+                      CharSequence base = rebrandCharSequence(original);
+                      if (base == null) base = "By subscribing to Linvogram Premium you agree to the Linvogram Terms of Service and Privacy Policy.";
+                      boolean active = false;
+                      try {
+                          UserConfig uc = UserConfig.getInstance(account);
+                          TLRPC.User u = uc != null ? uc.getCurrentUser() : null;
+                          active = isLinvoPremium(u);
+                      } catch (Throwable ignored) {}
+                      if (active && premiumExpiry != null && !premiumExpiry.trim().isEmpty()) {
+                          String tail = "\n\nYour Linvogram Premium expires on " + premiumExpiry.trim();
+                          if (!base.toString().contains("expires on")) {
+                              android.text.SpannableStringBuilder ssb = new android.text.SpannableStringBuilder(base);
+                              ssb.append(tail);
+                              return ssb;
+                          }
+                      }
+                      return base;
+                  } catch (Throwable t) {
+                      return original;
+                  }
+              }
+
+              private static void setFreezeConfigSafe(MessagesController mc, int since, int until, String appealUrl) {
+                  try {
+                      Field cfgF = mc.getClass().getDeclaredField("config");
+                      cfgF.setAccessible(true);
+                      Object cfg = cfgF.get(mc);
+                      if (cfg == null) return;
+                      setConfigValueSafe(cfg, "freezeSinceDate", Integer.valueOf(since));
+                      setConfigValueSafe(cfg, "freezeUntilDate", Integer.valueOf(until));
+                      if (appealUrl != null && !appealUrl.isEmpty()) {
+                          setConfigValueSafe(cfg, "freezeAppealUrl", appealUrl);
+                      }
+                  } catch (Throwable ignored) {}
+              }
+
+              private static void setConfigValueSafe(Object cfg, String fieldName, Object newVal) {
+                  try {
+                      Field f = cfg.getClass().getField(fieldName);
+                      Object holder = f.get(cfg);
+                      if (holder == null) return;
+                      try {
+                          java.lang.reflect.Method m = holder.getClass().getMethod("set", newVal instanceof Integer ? int.class : String.class);
+                          m.invoke(holder, newVal);
+                          return;
+                      } catch (Throwable ignored) {}
+                      try {
+                          Field vf = holder.getClass().getDeclaredField("value");
+                          vf.setAccessible(true);
+                          vf.set(holder, newVal);
+                      } catch (Throwable ignored) {}
+                  } catch (Throwable ignored) {}
+              }
+
+              public static boolean isCurrentUserFrozen(MessagesController mc) {
+                  try {
+                      ensureLoaded();
+                      if (isFrozen) return true;
+                      if (mc != null && mc.config != null) {
+                          return mc.config.freezeSinceDate.get() != 0 && mc.config.freezeUntilDate.get() != 0;
+                      }
+                  } catch (Throwable ignored) {}
+                  return false;
+              }
+
+              public static String getFreezeReason() {
+                  ensureLoaded();
+                  return (freezeReason == null || freezeReason.isEmpty())
+                      ? "Your account was frozen for breaking Linvogram Terms and Conditions."
+                      : freezeReason;
+              }
+
+              public static String getFreezeAppealHandle() {
+                  ensureLoaded();
+                  return (freezeAppealHandle == null || freezeAppealHandle.isEmpty()) ? "@LinvogramSupport" : freezeAppealHandle;
+              }
+
+              public static void checkBanDialog() {
+                  try {
+                      ensureLoaded();
+                      if (!isBanned) {
+                          if (banLockDialog != null && banLockDialog.isShowing()) {
+                              banLockDialog.dismiss();
+                          }
+                          banLockDialog = null;
+                          return;
+                      }
+                      if (banLockDialog != null && banLockDialog.isShowing()) return;
+                      android.app.Activity act = null;
+                      try {
+                          java.lang.reflect.Field f = org.telegram.ui.LaunchActivity.class.getDeclaredField("instance");
+                          f.setAccessible(true);
+                          act = (android.app.Activity) f.get(null);
+                      } catch (Throwable ignored) {}
+                      if (act == null || act.isFinishing()) return;
+                      android.widget.LinearLayout root = new android.widget.LinearLayout(act);
+                      root.setOrientation(android.widget.LinearLayout.VERTICAL);
+                      root.setGravity(android.view.Gravity.CENTER);
+                      root.setPadding(AndroidUtilities.dp(28), AndroidUtilities.dp(28), AndroidUtilities.dp(28), AndroidUtilities.dp(28));
+                      root.setBackgroundColor(0xFF0F172A);
+
+                      android.widget.TextView ico = new android.widget.TextView(act);
+                      ico.setText("🚫");
+                      ico.setTextSize(54);
+                      ico.setGravity(android.view.Gravity.CENTER);
+                      root.addView(ico);
+
+                      android.widget.TextView title = new android.widget.TextView(act);
+                      title.setText("Access Suspended on Linvogram");
+                      title.setTextColor(0xFFFFFFFF);
+                      title.setTextSize(21);
+                      title.setTypeface(AndroidUtilities.bold());
+                      title.setGravity(android.view.Gravity.CENTER);
+                      title.setPadding(0, AndroidUtilities.dp(14), 0, AndroidUtilities.dp(8));
+                      root.addView(title);
+
+                      android.widget.TextView msg = new android.widget.TextView(act);
+                      String r = (banReason == null || banReason.isEmpty()) ? "Your Linvogram access has been suspended by Admin." : banReason;
+                      msg.setText(r);
+                      msg.setTextColor(0xFFCBD5E1);
+                      msg.setTextSize(14);
+                      msg.setGravity(android.view.Gravity.CENTER);
+                      root.addView(msg);
+
+                      android.widget.Button btn = new android.widget.Button(act);
+                      btn.setText("Close App");
+                      btn.setTextColor(0xFFFFFFFF);
+                      btn.setBackgroundColor(0xFF6D28D9);
+                      android.widget.LinearLayout.LayoutParams lp = new android.widget.LinearLayout.LayoutParams(
+                          android.view.ViewGroup.LayoutParams.MATCH_PARENT, AndroidUtilities.dp(46));
+                      lp.topMargin = AndroidUtilities.dp(24);
+                      btn.setOnClickListener(v -> android.os.Process.killProcess(android.os.Process.myPid()));
+                      root.addView(btn, lp);
+
+                      android.app.Dialog d = new android.app.Dialog(act, android.R.style.Theme_Black_NoTitleBar_Fullscreen);
+                      d.setContentView(root);
+                      d.setCancelable(false);
+                      d.setCanceledOnTouchOutside(false);
+                      d.show();
+                      banLockDialog = d;
+                  } catch (Throwable ignored) {}
+              }
+
+              public static void mergeStarTransactions(
+                  int account,
+                  ArrayList<org.telegram.tgnet.tl.TL_stars.StarsTransaction>[] transactions,
+                  boolean[] transactionsExist
+              ) {
+                  try {
+                      ensureLoaded();
+                      if (transactions == null || transactions.length < 3) return;
+                      if (starTxnsJson == null || starTxnsJson.length() < 4) return;
+                      JSONArray arr = new JSONArray(starTxnsJson);
+                      if (arr.length() == 0) return;
+
+                      java.util.HashSet<String> seen = new java.util.HashSet<>();
+                      for (org.telegram.tgnet.tl.TL_stars.StarsTransaction existing : transactions[0]) {
+                          if (existing != null && existing.id != null) seen.add(existing.id);
+                      }
+
+                      UserConfig uc = UserConfig.getInstance(account);
+                      TLRPC.User u = uc != null ? uc.getCurrentUser() : null;
+                      String myUname = u != null ? norm(u.username) : "";
+                      String myId = (u != null && u.id != 0) ? String.valueOf(Math.abs(u.id)) : "";
+
+                      java.text.SimpleDateFormat sdf = new java.text.SimpleDateFormat("yyyy-MM-dd HH:mm", java.util.Locale.US);
+                      sdf.setTimeZone(java.util.TimeZone.getTimeZone("UTC"));
+
+                      for (int i = arr.length() - 1; i >= 0; i--) {
+                          JSONObject o = arr.optJSONObject(i);
+                          if (o == null) continue;
+                          String rawId = o.optString("id", "");
+                          String txId = "lg_" + rawId;
+                          if (rawId.isEmpty() || seen.contains(txId)) continue;
+
+                          String kind = o.optString("kind", "");
+                          String fromU = norm(o.optString("from", ""));
+                          String toU = norm(o.optString("to", ""));
+                          long amt = Math.abs(o.optLong("amount", 0L));
+                          if (amt == 0L) continue;
+
+                          boolean incoming = "admin_add".equals(kind)
+                              || "convert".equals(kind)
+                              || (!toU.isEmpty() && (toU.equals(myUname) || toU.equals(myId)) && !fromU.equals(myUname) && !fromU.equals(myId));
+
+                          org.telegram.tgnet.tl.TL_stars.StarsTransaction tx = new org.telegram.tgnet.tl.TL_stars.StarsTransaction();
+                          tx.id = txId;
+                          tx.amount = org.telegram.tgnet.tl.TL_stars.StarsAmount.ofStars(incoming ? amt : -amt);
+                          tx.title = "Linvogram";
+                          tx.description = o.optString("detail", incoming ? "Linvogram Stars Added" : "Linvogram Purchase");
+                          tx.flags |= 8 | 16;
+                          tx.peer = createLinvogramPeer();
+                          if (kind.contains("gift") || "spend".equals(kind)) {
+                              tx.gift = true;
+                          }
+                          int ts = (int) (System.currentTimeMillis() / 1000L);
+                          String timeStr = o.optString("time", "");
+                          if (!timeStr.isEmpty()) {
+                              try {
+                                  java.util.Date parsed = sdf.parse(timeStr.length() > 16 ? timeStr.substring(0, 16) : timeStr);
+                                  if (parsed != null) ts = (int) (parsed.getTime() / 1000L);
+                              } catch (Throwable ignored) {}
+                          }
+                          tx.date = ts;
+                          tx.transaction_date = ts;
+
+                          transactions[0].add(0, tx);
+                          transactions[incoming ? 1 : 2].add(0, tx);
+                          seen.add(txId);
+                          if (transactionsExist != null && transactionsExist.length >= 3) {
+                              transactionsExist[0] = true;
+                              transactionsExist[incoming ? 1 : 2] = true;
+                          }
+                      }
+                  } catch (Throwable ignored) {}
+              }
+
+              private static org.telegram.tgnet.tl.TL_stars.StarsTransactionPeer createLinvogramPeer() {
+                  String[] candidates = new String[] {
+                      "org.telegram.tgnet.tl.TL_stars$TL_starsTransactionPeerAppStore",
+                      "org.telegram.tgnet.tl.TL_stars$TL_starsTransactionPeerFragment",
+                      "org.telegram.tgnet.tl.TL_stars$TL_starsTransactionPeerAPI",
+                      "org.telegram.tgnet.tl.TL_stars$TL_starsTransactionPeerUnsupported"
+                  };
+                  for (String cn : candidates) {
+                      try {
+                          Class<?> c = Class.forName(cn);
+                          return (org.telegram.tgnet.tl.TL_stars.StarsTransactionPeer) c.getDeclaredConstructor().newInstance();
+                      } catch (Throwable ignored) {}
+                  }
+                  return null;
+              }
+
           }
           EOF
           echo "Added LinvogramRemote.java"
@@ -1456,7 +1799,14 @@ jobs:
           print(f"Hooked {gl_hits} GiftsList.starUserGiftsLoaded sites -> bought Gifts & Collectibles NEVER disappear on reload!")
 
           sc.write_text(sct, encoding="utf-8")
-          print("Patched StarsController.java -> native Linvogram Stars balance!")
+          # Hook StarsController transaction merging (All / Incoming / Outgoing)
+          sct = re.sub(
+              r'(NotificationCenter\.getInstance\(currentAccount\)\.postNotificationName\(NotificationCenter\.starTransactionsLoaded\);)',
+              r'{ org.telegram.messenger.LinvogramRemote.mergeStarTransactions(currentAccount, transactions, transactionsExist); \1 }',
+              sct
+          )
+          sc.write_text(sct, encoding="utf-8")
+          print("Patched StarsController.java -> native Linvogram Stars balance & transactions!")
 
           # 7e. Native StarsIntroActivity: NO external browser redirect!
           #     Sync live balance onResume() + add crisp floating "Gifts & NFTs Store" button that opens in-app WebView sheet
@@ -1596,6 +1946,62 @@ jobs:
                   if gnew != graw:
                       gf.write_text(gnew, encoding="utf-8")
                       print(f"Patched AppName in {gf}")
+          EOF
+
+      - name: Patch Premium Footer Expiry, Freeze Alert & Ban Lock
+        run: |
+          python3 - << 'EOF'
+          import re, pathlib
+
+          # 1. MessagesController.isFrozen()
+          mc = pathlib.Path("TMessagesProj/src/main/java/org/telegram/messenger/MessagesController.java")
+          if mc.exists():
+              mct = mc.read_text(encoding="utf-8")
+              old_fz = "return config.freezeSinceDate.get() != 0 && config.freezeUntilDate.get() != 0;"
+              if old_fz in mct:
+                  mct = mct.replace(old_fz, "return LinvogramRemote.isCurrentUserFrozen(this);", 1)
+                  mc.write_text(mct, encoding="utf-8")
+                  print("Patched MessagesController.isFrozen() -> LinvogramRemote!")
+
+          # 2. PremiumPreviewFragment.java -> privacyRow footer rebrand + expiry date
+          ppf = pathlib.Path("TMessagesProj/src/main/java/org/telegram/ui/PremiumPreviewFragment.java")
+          if ppf.exists():
+              t = ppf.read_text(encoding="utf-8")
+              t2 = re.sub(
+                  r'(case\s+VIEW_TYPE_PRIVACY:[\s\S]{0,600}?cell\.setText\()([^;]+)(\);)',
+                  lambda m: m.group(1) + f"org.telegram.messenger.LinvogramRemote.formatPremiumFooter(currentAccount, {m.group(2)})" + m.group(3),
+                  t,
+                  count=1
+              )
+              if t2 != t:
+                  ppf.write_text(t2, encoding="utf-8")
+                  print("Patched PremiumPreviewFragment privacy footer + expiry date!")
+              else:
+                  print("PremiumPreviewFragment privacy case fallback active")
+
+          # 3. AccountFrozenAlert.java -> Linvogram branding & dynamic appeal handle
+          afa = pathlib.Path("TMessagesProj/src/main/java/org/telegram/ui/AccountFrozenAlert.java")
+          if afa.exists():
+              at = afa.read_text(encoding="utf-8")
+              at = at.replace('"Telegram"', '"Linvogram"')
+              at_lines = []
+              for ln in at.splitlines(True):
+                  if '"@SpamBot"' in ln and 'case ' not in ln and 'final ' not in ln:
+                      ln = ln.replace('"@SpamBot"', 'org.telegram.messenger.LinvogramRemote.getFreezeAppealHandle()')
+                  at_lines.append(ln)
+              at = "".join(at_lines)
+              afa.write_text(at, encoding="utf-8")
+              print("Patched AccountFrozenAlert.java -> Linvogram freeze branding!")
+
+          # 4. LaunchActivity.onResume -> checkBanDialog()
+          la = pathlib.Path("TMessagesProj/src/main/java/org/telegram/ui/LaunchActivity.java")
+          if la.exists():
+              lat = la.read_text(encoding="utf-8")
+              m_res = re.search(r'(protected\s+void\s+onResume\s*\(\)\s*\{\s*super\.onResume\(\);)', lat)
+              if m_res:
+                  lat = lat[:m_res.end()] + "\n        org.telegram.messenger.LinvogramRemote.checkBanDialog();" + lat[m_res.end():]
+                  la.write_text(lat, encoding="utf-8")
+                  print("Patched LaunchActivity.onResume -> checkBanDialog()!")
           EOF
 
       - name: Deep Rebrand All Text (Telegram -> Linvogram)
