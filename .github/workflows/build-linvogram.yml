@@ -687,6 +687,7 @@ jobs:
                       long targetId = recipientDialogId != 0 ? Math.abs(recipientDialogId) : Math.abs(myId);
 
                       TL_stars.TL_savedStarGift saved = new TL_stars.TL_savedStarGift();
+                      if (gift.resell_amount != null) gift.resell_amount.clear();
                       saved.gift = gift;
                       saved.date = (int) (System.currentTimeMillis() / 1000L);
                       saved.unsaved = false;
@@ -1442,11 +1443,17 @@ jobs:
           assert m_glc is not None, "GiftsList constructor not found"
           sct = sct[:m_glc.end()] + "\n            org.telegram.messenger.LinvogramRemote.mergeProfileGifts(currentAccount, dialogId, gifts);\n            totalCount = Math.max(totalCount, gifts.size());" + sct[m_glc.end():]
 
-          m_gln = re.search(r'(public\s+void\s+notifyUpdate\s*\(\s*\)\s*\{)', sct[m_glc.end():])
-          assert m_gln is not None, "GiftsList.notifyUpdate() not found"
-          gln_abs_end = m_glc.end() + m_gln.end()
-          sct = sct[:gln_abs_end] + "\n            org.telegram.messenger.LinvogramRemote.mergeProfileGifts(currentAccount, dialogId, gifts);\n            totalCount = Math.max(totalCount, gifts.size());" + sct[gln_abs_end:]
-          print("Hooked StarsController.GiftsList -> bought Gifts & Collectibles now appear on Profile!")
+          # Inject mergeProfileGifts right before EVERY starUserGiftsLoaded post inside GiftsList
+          # so async load() from Telegram server can NEVER wipe Linvogram gifts!
+          gl_tail = sct[m_glc.end():]
+          gl_post_re = re.compile(r'([ \t]*NotificationCenter\.getInstance\(currentAccount\)\.postNotificationName\(NotificationCenter\.starUserGiftsLoaded\s*,\s*dialogId\s*,\s*GiftsList\.this\)\s*;)')
+          gl_tail_new, gl_hits = gl_post_re.subn(
+              r'            { org.telegram.messenger.LinvogramRemote.mergeProfileGifts(currentAccount, dialogId, gifts); totalCount = Math.max(totalCount, gifts.size()); \1 }',
+              gl_tail
+          )
+          assert gl_hits >= 1, "No GiftsList starUserGiftsLoaded notifications found!"
+          sct = sct[:m_glc.end()] + gl_tail_new
+          print(f"Hooked {gl_hits} GiftsList.starUserGiftsLoaded sites -> bought Gifts & Collectibles NEVER disappear on reload!")
 
           sc.write_text(sct, encoding="utf-8")
           print("Patched StarsController.java -> native Linvogram Stars balance!")
