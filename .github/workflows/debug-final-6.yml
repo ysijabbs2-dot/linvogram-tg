@@ -1,0 +1,39 @@
+name: Debug Final 6 Features
+
+on:
+  workflow_dispatch:
+
+jobs:
+  inspect:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+        with:
+          sparse-checkout: |
+            TMessagesProj/src/main/java/org/telegram/ui/AccountFrozenAlert.java
+            TMessagesProj/src/main/java/org/telegram/ui/PeerColorActivity.java
+            TMessagesProj/src/main/java/org/telegram/ui/Stars/StarsController.java
+            TMessagesProj/src/main/java/org/telegram/ui/Stars/StarGiftSheet.java
+            TMessagesProj/src/main/java/org/telegram/ui/ProfileActivity.java
+            TMessagesProj/src/main/java/org/telegram/ui/SettingsActivity.java
+            TMessagesProj/src/main/java/org/telegram/messenger/MessagesController.java
+            TMessagesProj/src/main/java/org/telegram/messenger/UserObject.java
+
+      - name: 1. AccountFrozenAlert & config freeze fields
+        run: |
+          grep -n -E "freezeUntilDate|freezeSinceDate|freezeAppealUrl|SpamBot|formatDate" TMessagesProj/src/main/java/org/telegram/ui/AccountFrozenAlert.java | head -n 45
+          echo "=== MessagesController config freeze class ==="
+          grep -n -C 2 "freezeUntilDate" TMessagesProj/src/main/java/org/telegram/messenger/MessagesController.java | head -n 25
+
+      - name: 2. PeerColorActivity My Gifts loader
+        run: |
+          grep -n -C 3 -E "GiftsList|uniqueGifts|myGifts|collectible|profile_color|updateColor" TMessagesProj/src/main/java/org/telegram/ui/PeerColorActivity.java | head -n 55
+
+      - name: 3. Pin & Wear Gift methods
+        run: |
+          grep -n -C 2 -E "togglePinned|pinned_to_top|TL_payments_toggleChatStarGiftPinned|updateEmojiStatus|TL_emojiStatusCollectible|wear" TMessagesProj/src/main/java/org/telegram/ui/Stars/StarsController.java TMessagesProj/src/main/java/org/telegram/ui/Stars/StarGiftSheet.java | head -n 55
+
+      - name: 4. Linvogram Features (TelegramTips) click
+        run: |
+          grep -n -C 3 -E "TelegramTips|TelegramFeatures|featuresRow|openUsername" TMessagesProj/src/main/java/org/telegram/ui/ProfileActivity.java TMessagesProj/src/main/java/org/telegram/ui/SettingsActivity.java | head -n 45
