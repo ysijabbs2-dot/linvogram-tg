@@ -1,0 +1,18 @@
+name: Check Profile Gifts Fields (15s Check)
+
+on:
+  workflow_dispatch:
+
+jobs:
+  inspect:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Inspect GiftsList & SavedStarGift fields
+        run: |
+          echo "=== StarsController.GiftsList fields & load() ==="
+          sed -n '3515,3615p' TMessagesProj/src/main/java/org/telegram/ui/Stars/StarsController.java
+          echo "=== TL_stars.SavedStarGift fields ==="
+          grep -n -A 35 "class SavedStarGift" TMessagesProj/src/main/java/org/telegram/tgnet/tl/TL_stars.java | head -n 40
+          echo "=== stargifts_count usages in ProfileActivity ==="
+          grep -n "stargifts_count" TMessagesProj/src/main/java/org/telegram/ui/ProfileActivity.java | head -n 20
