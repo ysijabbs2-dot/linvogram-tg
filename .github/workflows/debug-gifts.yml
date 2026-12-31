@@ -1,0 +1,20 @@
+name: Check Gift Buy & Profile Hooks (15s Check)
+
+on:
+  workflow_dispatch:
+
+jobs:
+  inspect:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Inspect GiftSheet, StarGiftSheet & ProfileGifts signatures
+        run: |
+          echo "=== StarsController gift/buy methods ==="
+          grep -nE "public .*Gift|sendForm|buyStar|resale|getUserGifts|getSavedStarGifts" TMessagesProj/src/main/java/org/telegram/ui/Stars/StarsController.java | head -n 50
+          echo "=== GiftSheet.java key classes/methods ==="
+          grep -nE "class GiftSheet|onClick|buy|send|StarGiftSheet|showGift|getBalance" TMessagesProj/src/main/java/org/telegram/ui/Gifts/GiftSheet.java | head -n 45
+          echo "=== StarGiftSheet.java buy/send/resale methods ==="
+          grep -nE "class StarGiftSheet|public .*show|buy|resale|sendStarGift|onClick|TL_payments_sendStarsForm|TL_payments_getPaymentForm|getBalance" TMessagesProj/src/main/java/org/telegram/ui/Stars/StarGiftSheet.java | head -n 60
+          echo "=== ProfileGiftsContainer.java / ProfileGiftsView.java ==="
+          grep -nE "class ProfileGifts|getList|setUserId|updateGifts|savedStarGifts" TMessagesProj/src/main/java/org/telegram/ui/Gifts/ProfileGiftsContainer.java TMessagesProj/src/main/java/org/telegram/ui/Stars/ProfileGiftsView.java | head -n 30
