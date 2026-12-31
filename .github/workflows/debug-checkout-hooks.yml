@@ -1,0 +1,21 @@
+name: debug-checkout-hooks
+on: workflow_dispatch
+
+jobs:
+  inspect:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout exact files
+        uses: actions/checkout@v4
+        with:
+          sparse-checkout: |
+            TMessagesProj/src/main/java/org/telegram/ui/PremiumPreviewFragment.java
+            TMessagesProj/src/main/java/org/telegram/ui/Stars/StarsIntroActivity.java
+
+      - name: 1. PremiumPreviewFragment subscribe click
+        run: |
+          grep -n -C 5 -E "buyPremium|sentPremiumButton|premiumButtonView|buttonView\.setOnClick|onClick.*Premium|PremiumBot" TMessagesProj/src/main/java/org/telegram/ui/PremiumPreviewFragment.java | head -n 70
+
+      - name: 2. StarsIntroActivity Buy Stars click
+        run: |
+          grep -n -C 5 -E "buyStars|StarsPurchase|topUp|starButton|buyButton|StarsOptionsSheet|openBuy|sendStars" TMessagesProj/src/main/java/org/telegram/ui/Stars/StarsIntroActivity.java | head -n 70
