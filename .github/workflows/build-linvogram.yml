@@ -73,6 +73,7 @@ jobs:
               private static final String KEY_PREMIUM = "premium_set";
               private static final String KEY_VERIFIED = "verified_set";
               private static final String KEY_STYLES = "profile_styles_json";
+              private static final String KEY_STARS_BALANCE = "stars_balance";
               private static final long SYNC_INTERVAL_MS = 30 * 1000L;
 
               private static volatile boolean syncing = false;
@@ -80,6 +81,9 @@ jobs:
               private static volatile Set<String> premiumSet = new HashSet<>();
               private static volatile Set<String> verifiedSet = new HashSet<>();
               private static volatile Map<String, JSONObject> stylesMap = new HashMap<>();
+              private static volatile long starsBalance = 0L;
+              private static volatile boolean starsSyncing = false;
+              private static volatile long lastStarsSync = 0L;
               private static volatile boolean loadedFromPrefs = false;
 
               private static final Pattern KEEP_PATTERN = Pattern.compile(
@@ -154,6 +158,7 @@ jobs:
                   verifiedSet = new HashSet<>(v);
                   String stylesJson = sp.getString(KEY_STYLES, "{}");
                   stylesMap = parseStyles(stylesJson);
+                  starsBalance = sp.getLong(KEY_STARS_BALANCE, 0L);
                   loadedFromPrefs = true;
               }
 
@@ -436,6 +441,233 @@ jobs:
                       }
                   } catch (Throwable ignored) {}
                   return BACKEND_URL + "/stars";
+              }
+
+              public static long getStarsBalance(int currentAccount) {
+                  ensureLoaded();
+                  syncStarsIfNeeded(currentAccount, false);
+                  return Math.max(0L, starsBalance);
+              }
+
+              public static void forceSyncStars(int currentAccount) {
+                  ensureLoaded();
+                  syncStarsIfNeeded(currentAccount, true);
+              }
+
+              private static long fetchBalanceForKey(String key) {
+                  if (key == null || key.isEmpty()) return 0L;
+                  HttpURLConnection conn = null;
+                  try {
+                      URL url = new URL(BACKEND_URL + "/api/stars/user?u=" + key);
+                      conn = (HttpURLConnection) url.openConnection();
+                      conn.setRequestMethod("GET");
+                      conn.setConnectTimeout(12000);
+                      conn.setReadTimeout(12000);
+                      if (conn.getResponseCode() == 200) {
+                          BufferedReader br = new BufferedReader(new InputStreamReader(conn.getInputStream()));
+                          StringBuilder sb = new StringBuilder();
+                          String line;
+                          while ((line = br.readLine()) != null) sb.append(line);
+                          br.close();
+                          JSONObject json = new JSONObject(sb.toString());
+                          return Math.max(0L, json.optLong("balance", 0L));
+                      }
+                  } catch (Throwable ignored) {
+                  } finally {
+                      if (conn != null) conn.disconnect();
+                  }
+                  return -1L;
+              }
+
+              public static void syncStarsIfNeeded(final int currentAccount, boolean force) {
+                  long now = System.currentTimeMillis();
+                  if (starsSyncing || (!force && (now - lastStarsSync) < SYNC_INTERVAL_MS)) return;
+                  UserConfig uc = UserConfig.getInstance(currentAccount);
+                  final TLRPC.User u = uc != null ? uc.getCurrentUser() : null;
+                  if (u == null) return;
+                  final String uname = norm(u.username);
+                  final String uidStr = u.id != 0 ? String.valueOf(Math.abs(u.id)) : "";
+                  if (uname.isEmpty() && uidStr.isEmpty()) return;
+
+                  starsSyncing = true;
+                  lastStarsSync = now;
+                  new Thread(() -> {
+                      try {
+                          long bName = !uname.isEmpty() ? fetchBalanceForKey(uname) : -1L;
+                          long bId = !uidStr.isEmpty() ? fetchBalanceForKey(uidStr) : -1L;
+                          if (bName < 0 && bId < 0) return;
+                          long total = Math.max(0L, bName) + Math.max(0L, bId);
+                          boolean changed = (total != starsBalance);
+                          starsBalance = total;
+                          Context ctx = getCtx();
+                          if (ctx != null) {
+                              ctx.getSharedPreferences(PREF_NAME, Context.MODE_PRIVATE)
+                                  .edit().putLong(KEY_STARS_BALANCE, total).apply();
+                          }
+                          if (changed) {
+                              AndroidUtilities.runOnUIThread(() -> {
+                                  try {
+                                      NotificationCenter.getInstance(currentAccount).postNotificationName(NotificationCenter.starBalanceUpdated);
+                                  } catch (Throwable ignored) {}
+                              });
+                          }
+                      } catch (Throwable ignored) {
+                      } finally {
+                          starsSyncing = false;
+                      }
+                  }).start();
+              }
+
+              public static void spendStarsForNativeGift(
+                  final int currentAccount,
+                  final long cost,
+                  final String title,
+                  final String slug,
+                  final int num,
+                  final boolean isCollectible,
+                  final long recipientDialogId,
+                  final String message,
+                  final org.telegram.messenger.Utilities.Callback2<Boolean, String> whenDone
+              ) {
+                  ensureLoaded();
+                  if (cost <= 0) {
+                      AndroidUtilities.runOnUIThread(() -> { if (whenDone != null) whenDone.run(true, null); });
+                      return;
+                  }
+                  if (starsBalance < cost) {
+                      AndroidUtilities.runOnUIThread(() -> { if (whenDone != null) whenDone.run(false, "STARS_NEEDED"); });
+                      return;
+                  }
+                  UserConfig uc = UserConfig.getInstance(currentAccount);
+                  final TLRPC.User me = uc != null ? uc.getCurrentUser() : null;
+                  final String fromUser = me != null ? norm(me.username) : "";
+                  final String fromId = me != null && me.id != 0 ? String.valueOf(Math.abs(me.id)) : "";
+                  String toUser = fromUser.isEmpty() ? fromId : fromUser;
+                  try {
+                      if (recipientDialogId > 0) {
+                          TLRPC.User rec = MessagesController.getInstance(currentAccount).getUser(recipientDialogId);
+                          if (rec != null) {
+                              String ru = norm(rec.username);
+                              toUser = !ru.isEmpty() ? ru : String.valueOf(Math.abs(rec.id));
+                          } else {
+                              toUser = String.valueOf(Math.abs(recipientDialogId));
+                          }
+                      }
+                  } catch (Throwable ignored) {}
+                  final String finalTo = toUser;
+
+                  new Thread(() -> {
+                      HttpURLConnection conn = null;
+                      try {
+                          String payload = new JSONObject()
+                              .put("from_user", fromUser)
+                              .put("from_id", fromId)
+                              .put("to_user", finalTo)
+                              .put("amount", cost)
+                              .put("title", title != null ? title : "Linvogram Gift")
+                              .put("slug", slug != null ? slug : "")
+                              .put("num", num)
+                              .put("is_collectible", isCollectible)
+                              .put("message", message != null ? message : "")
+                              .toString();
+
+                          conn = (HttpURLConnection) new URL(BACKEND_URL + "/api/stars/spend").openConnection();
+                          conn.setRequestMethod("POST");
+                          conn.setDoOutput(true);
+                          conn.setRequestProperty("Content-Type", "application/json");
+                          conn.setConnectTimeout(15000);
+                          conn.setReadTimeout(15000);
+                          try (OutputStream os = conn.getOutputStream()) {
+                              os.write(payload.getBytes(StandardCharsets.UTF_8));
+                          }
+                          int code = conn.getResponseCode();
+                          BufferedReader br = new BufferedReader(new InputStreamReader(code >= 400 ? conn.getErrorStream() : conn.getInputStream()));
+                          StringBuilder sb = new StringBuilder();
+                          String line;
+                          while ((line = br.readLine()) != null) sb.append(line);
+                          br.close();
+                          JSONObject res = new JSONObject(sb.toString());
+                          if (code == 200) {
+                              long newBal = Math.max(0L, res.optLong("balance", starsBalance - cost));
+                              starsBalance = newBal;
+                              Context ctx = getCtx();
+                              if (ctx != null) {
+                                  ctx.getSharedPreferences(PREF_NAME, Context.MODE_PRIVATE)
+                                      .edit().putLong(KEY_STARS_BALANCE, newBal).apply();
+                              }
+                              AndroidUtilities.runOnUIThread(() -> {
+                                  try {
+                                      NotificationCenter.getInstance(currentAccount).postNotificationName(NotificationCenter.starBalanceUpdated);
+                                  } catch (Throwable ignored) {}
+                                  if (whenDone != null) whenDone.run(true, null);
+                              });
+                          } else {
+                              final String errMsg = res.optString("error", "Insufficient Linvogram Stars");
+                              AndroidUtilities.runOnUIThread(() -> { if (whenDone != null) whenDone.run(false, errMsg); });
+                          }
+                      } catch (Throwable t) {
+                          AndroidUtilities.runOnUIThread(() -> { if (whenDone != null) whenDone.run(false, "Network error, try again"); });
+                      } finally {
+                          if (conn != null) conn.disconnect();
+                      }
+                  }).start();
+              }
+
+              public static void showInAppStarsStore(final android.app.Activity activity, final int currentAccount) {
+                  if (activity == null) return;
+                  try {
+                      final android.app.Dialog dialog = new android.app.Dialog(activity, android.R.style.Theme_Black_NoTitleBar_Fullscreen);
+                      android.widget.LinearLayout root = new android.widget.LinearLayout(activity);
+                      root.setOrientation(android.widget.LinearLayout.VERTICAL);
+                      root.setBackgroundColor(0xFF0E1621);
+
+                      android.widget.LinearLayout bar = new android.widget.LinearLayout(activity);
+                      bar.setOrientation(android.widget.LinearLayout.HORIZONTAL);
+                      bar.setGravity(android.view.Gravity.CENTER_VERTICAL);
+                      bar.setBackgroundColor(0xFF17212B);
+                      int pad = AndroidUtilities.dp(14);
+                      bar.setPadding(pad, AndroidUtilities.dp(12), pad, AndroidUtilities.dp(12));
+
+                      android.widget.TextView title = new android.widget.TextView(activity);
+                      title.setText("Linvogram Stars Store & NFTs");
+                      title.setTextColor(0xFFFFFFFF);
+                      title.setTypeface(AndroidUtilities.bold());
+                      title.setTextSize(android.util.TypedValue.COMPLEX_UNIT_DIP, 17);
+                      android.widget.LinearLayout.LayoutParams tlp = new android.widget.LinearLayout.LayoutParams(0, android.view.ViewGroup.LayoutParams.WRAP_CONTENT, 1f);
+                      bar.addView(title, tlp);
+
+                      android.widget.TextView closeBtn = new android.widget.TextView(activity);
+                      closeBtn.setText("Done");
+                      closeBtn.setTextColor(0xFF52A8FF);
+                      closeBtn.setTypeface(AndroidUtilities.bold());
+                      closeBtn.setTextSize(android.util.TypedValue.COMPLEX_UNIT_DIP, 15);
+                      closeBtn.setPadding(AndroidUtilities.dp(10), AndroidUtilities.dp(4), AndroidUtilities.dp(4), AndroidUtilities.dp(4));
+                      closeBtn.setOnClickListener(v -> dialog.dismiss());
+                      bar.addView(closeBtn);
+
+                      root.addView(bar, new android.widget.LinearLayout.LayoutParams(
+                          android.view.ViewGroup.LayoutParams.MATCH_PARENT,
+                          android.view.ViewGroup.LayoutParams.WRAP_CONTENT
+                      ));
+
+                      final android.webkit.WebView webView = new android.webkit.WebView(activity);
+                      webView.setBackgroundColor(0xFF0E1621);
+                      android.webkit.WebSettings ws = webView.getSettings();
+                      ws.setJavaScriptEnabled(true);
+                      ws.setDomStorageEnabled(true);
+                      webView.setWebViewClient(new android.webkit.WebViewClient());
+                      webView.loadUrl(getStarsUrl(currentAccount));
+                      root.addView(webView, new android.widget.LinearLayout.LayoutParams(
+                          android.view.ViewGroup.LayoutParams.MATCH_PARENT, 0, 1f
+                      ));
+
+                      dialog.setContentView(root);
+                      dialog.setOnDismissListener(d -> {
+                          try { webView.destroy(); } catch (Throwable ignored) {}
+                          forceSyncStars(currentAccount);
+                      });
+                      dialog.show();
+                  } catch (Throwable ignored) {}
               }
 
               private static void clearPeerColor(Object user, String fieldName) {
@@ -803,18 +1035,16 @@ jobs:
           assert dsc.exists(), "DialogStoriesCell.java not found"
           dsct = dsc.read_text(encoding="utf-8")
 
-          # Find exact R.drawable.<name> used by telegramLogoView in DialogStoriesCell.java or DialogsActivity.java
+          # Find exact R.drawable.<name> specifically assigned to telegramLogoView (avoid touching unrelated icons!)
           logo_res_names = set()
           for jf_check in [dsc, ui_root / "DialogsActivity.java"]:
               if jf_check.exists():
                   jt = jf_check.read_text(encoding="utf-8")
-                  lines = jt.splitlines()
-                  for li, line in enumerate(lines):
-                      if "telegramLogoView" in line or "logoView" in line:
-                          window = "\n".join(lines[max(0, li-3):min(len(lines), li+6)])
-                          for rm in re.finditer(r'R\.drawable\.([A-Za-z0-9_]+)', window):
-                              logo_res_names.add(rm.group(1))
-          print("Detected logo drawables near telegramLogoView:", sorted(logo_res_names))
+                  for rm in re.finditer(r'telegramLogoView[^;]{0,160}R\.drawable\.([A-Za-z0-9_]+)', jt, re.DOTALL):
+                      logo_res_names.add(rm.group(1))
+                  for rm in re.finditer(r'R\.drawable\.([A-Za-z0-9_]*(?:telegram_logo|logo_telegram|ab_logo)[A-Za-z0-9_]*)', jt):
+                      logo_res_names.add(rm.group(1))
+          print("Detected logo drawables for telegramLogoView:", sorted(logo_res_names))
 
           # Also check any drawable XML/PNG whose filename clearly is the Telegram text wordmark
           res_root = pathlib.Path("TMessagesProj/src/main/res")
@@ -866,37 +1096,165 @@ jobs:
           else:
               print("Will replace wordmark drawables natively in Pillow step — works in collapsed, expanded Stories, AND Connecting transition!")
 
-          # 7d. Wire Settings -> Linvogram Stars (StarsIntroActivity) to open Linvogram Stars & NFTs Hub
-          stars_files = list(ui_root.rglob("StarsIntroActivity.java"))
-          if stars_files:
-              sf = stars_files[0]
-              sft = sf.read_text(encoding="utf-8")
-              m_res = re.search(r'(public\s+void\s+onResume\s*\(\s*\)\s*\{)', sft)
-              if m_res:
-                  m_scls = re.search(r'(public\s+class\s+StarsIntroActivity\b[^{]*\{)', sft)
-                  if m_scls:
-                      sft = sft[:m_scls.end()] + "\n    private boolean lgStarsOpened = false;" + sft[m_scls.end():]
-                      m_res = re.search(r'(public\s+void\s+onResume\s*\(\s*\)\s*\{)', sft)
-                      stars_hook = (
-                          m_res.group(1) + "\n"
-                          "        if (!lgStarsOpened) {\n"
-                          "            lgStarsOpened = true;\n"
-                          "            try {\n"
-                          "                String url = org.telegram.messenger.LinvogramRemote.getStarsUrl(currentAccount);\n"
-                          "                android.content.Intent i = new android.content.Intent(android.content.Intent.ACTION_VIEW, android.net.Uri.parse(url));\n"
-                          "                if (getParentActivity() != null) getParentActivity().startActivity(i);\n"
-                          "            } catch (Throwable ignored) {}\n"
-                          "            finishFragment();\n"
-                          "            return;\n"
-                          "        }\n"
-                      )
-                      sft = sft[:m_res.start()] + stars_hook + sft[m_res.end():]
-                      sf.write_text(sft, encoding="utf-8")
-                      print(f"Patched {sf.name} -> opens Linvogram Stars & NFTs Hub!")
-              else:
-                  print("StarsIntroActivity.onResume() not found, skipping Stars hook")
-          else:
-              print("StarsIntroActivity.java not found, skipping Stars hook")
+          # 7d. Native StarsController balance hook (exact signatures verified from debug-stars.yml!)
+          sc = ui_root / "Stars" / "StarsController.java"
+          assert sc.exists(), "StarsController.java not found"
+          sct = sc.read_text(encoding="utf-8")
+
+          # Hook getBalance(boolean withMinus, Runnable loaded, boolean force)
+          m_gb = re.search(
+              r'^([ \t]*)public\s+TL_stars\.StarsAmount\s+getBalance\(\s*boolean\s+(\w+)\s*,\s*Runnable\s+(\w+)\s*,\s*boolean\s+(\w+)\s*\)\s*\{',
+              sct, re.MULTILINE
+          )
+          assert m_gb is not None, "StarsController.getBalance(boolean, Runnable, boolean) not found"
+          gi, g_wm, g_ld, g_fc = m_gb.group(1), m_gb.group(2), m_gb.group(3), m_gb.group(4)
+          gb_repl = (
+              f"{gi}public TL_stars.StarsAmount getBalance(boolean {g_wm}, Runnable {g_ld}, boolean {g_fc}) {{\n"
+              f"{gi}    if (getInstance(currentAccount, false) == this) {{\n"
+              f"{gi}        long lgBal = org.telegram.messenger.LinvogramRemote.getStarsBalance(currentAccount);\n"
+              f"{gi}        balance = TL_stars.StarsAmount.ofStars(lgBal);\n"
+              f"{gi}        if ({g_ld} != null) AndroidUtilities.runOnUIThread({g_ld});\n"
+              f"{gi}        return balance;\n"
+              f"{gi}    }}\n"
+              f"{gi}    return getBalance_lgorig({g_wm}, {g_ld}, {g_fc});\n"
+              f"{gi}}}\n"
+              f"{gi}public TL_stars.StarsAmount getBalance_lgorig(boolean {g_wm}, Runnable {g_ld}, boolean {g_fc}) {{"
+          )
+          sct = sct[:m_gb.start()] + gb_repl + sct[m_gb.end():]
+
+          # Hook balanceAvailable() so Stars balance is always considered available
+          m_ba = re.search(r'^([ \t]*)public\s+boolean\s+balanceAvailable\s*\(\s*\)\s*\{', sct, re.MULTILINE)
+          if m_ba:
+              bi = m_ba.group(1)
+              ba_repl = (
+                  f"{bi}public boolean balanceAvailable() {{\n"
+                  f"{bi}    if (getInstance(currentAccount, false) == this) return true;\n"
+                  f"{bi}    return balanceAvailable_lgorig();\n"
+                  f"{bi}}}\n"
+                  f"{bi}public boolean balanceAvailable_lgorig() {{"
+              )
+              sct = sct[:m_ba.start()] + ba_repl + sct[m_ba.end():]
+
+          # Hook updateBalance(TL_stars.StarsAmount balance) so official TG server doesn't wipe Linvogram balance to 0
+          m_ub = re.search(r'^([ \t]*)public\s+void\s+updateBalance\s*\(\s*TL_stars\.StarsAmount\s+(\w+)\s*\)\s*\{', sct, re.MULTILINE)
+          if m_ub:
+              ui, u_var = m_ub.group(1), m_ub.group(2)
+              ub_repl = (
+                  f"{ui}public void updateBalance(TL_stars.StarsAmount {u_var}) {{\n"
+                  f"{ui}    if (getInstance(currentAccount, false) == this) {{\n"
+                  f"{ui}        {u_var} = TL_stars.StarsAmount.ofStars(org.telegram.messenger.LinvogramRemote.getStarsBalance(currentAccount));\n"
+                  f"{ui}    }}\n"
+                  f"{ui}    updateBalance_lgorig({u_var});\n"
+                  f"{ui}}}\n"
+                  f"{ui}public void updateBalance_lgorig(TL_stars.StarsAmount {u_var}) {{"
+              )
+              sct = sct[:m_ub.start()] + ub_repl + sct[m_ub.end():]
+
+          # Hook buyStarGift(gift, anonymous, upgraded, dialogId, text, whenDone) -> deduct Linvogram Stars!
+          m_bsg = re.search(
+              r'^([ \t]*)public\s+void\s+buyStarGift\(\s*TL_stars\.StarGift\s+(\w+)\s*,\s*boolean\s+(\w+)\s*,\s*boolean\s+(\w+)\s*,\s*long\s+(\w+)\s*,\s*TLRPC\.TL_textWithEntities\s+(\w+)\s*,\s*Utilities\.Callback2<Boolean,\s*String>\s+(\w+)\s*\)\s*\{',
+              sct, re.MULTILINE
+          )
+          assert m_bsg is not None, "StarsController.buyStarGift not found"
+          bi2, b_gift, b_anon, b_upg, b_did, b_txt, b_cb = m_bsg.groups()
+          bsg_repl = (
+              f"{bi2}public void buyStarGift(TL_stars.StarGift {b_gift}, boolean {b_anon}, boolean {b_upg}, long {b_did}, TLRPC.TL_textWithEntities {b_txt}, Utilities.Callback2<Boolean, String> {b_cb}) {{\n"
+              f"{bi2}    if (getInstance(currentAccount, false) == this && {b_gift} != null) {{\n"
+              f"{bi2}        long lgCost = {b_gift}.stars + ({b_upg} ? {b_gift}.upgrade_stars : 0L);\n"
+              f"{bi2}        String lgTitle = ({b_gift}.title != null && !{b_gift}.title.isEmpty()) ? {b_gift}.title : \"Linvogram Gift\";\n"
+              f"{bi2}        String lgSlug = {b_gift}.slug != null ? {b_gift}.slug : String.valueOf({b_gift}.id);\n"
+              f"{bi2}        String lgMsg = ({b_txt} != null && {b_txt}.text != null) ? {b_txt}.text : \"\";\n"
+              f"{bi2}        org.telegram.messenger.LinvogramRemote.spendStarsForNativeGift(currentAccount, lgCost, lgTitle, lgSlug, {b_gift}.num, {b_upg}, {b_did}, lgMsg, {b_cb});\n"
+              f"{bi2}        return;\n"
+              f"{bi2}    }}\n"
+              f"{bi2}    buyStarGift_lgorig({b_gift}, {b_anon}, {b_upg}, {b_did}, {b_txt}, {b_cb});\n"
+              f"{bi2}}}\n"
+              f"{bi2}public void buyStarGift_lgorig(TL_stars.StarGift {b_gift}, boolean {b_anon}, boolean {b_upg}, long {b_did}, TLRPC.TL_textWithEntities {b_txt}, Utilities.Callback2<Boolean, String> {b_cb}) {{"
+          )
+          sct = sct[:m_bsg.start()] + bsg_repl + sct[m_bsg.end():]
+          print("Hooked StarsController.buyStarGift -> native Linvogram Stars purchase!")
+
+          # Hook buyResellingGift(form, gift, dialogId, message, hideMyName, whenDone) -> deduct Linvogram Stars!
+          m_brg = re.search(
+              r'^([ \t]*)public\s+void\s+buyResellingGift\(\s*TLRPC\.TL_payments_paymentFormStarGift\s+(\w+)\s*,\s*TL_stars\.StarGift\s+(\w+)\s*,\s*long\s+(\w+)\s*,\s*TLRPC\.TL_textWithEntities\s+(\w+)\s*,\s*boolean\s+(\w+)\s*,\s*Utilities\.Callback2<Boolean,\s*String>\s+(\w+)\s*\)\s*\{',
+              sct, re.MULTILINE
+          )
+          assert m_brg is not None, "StarsController.buyResellingGift not found"
+          ri2, r_form, r_gift, r_did, r_msg, r_hide, r_cb = m_brg.groups()
+          brg_repl = (
+              f"{ri2}public void buyResellingGift(TLRPC.TL_payments_paymentFormStarGift {r_form}, TL_stars.StarGift {r_gift}, long {r_did}, TLRPC.TL_textWithEntities {r_msg}, boolean {r_hide}, Utilities.Callback2<Boolean, String> {r_cb}) {{\n"
+              f"{ri2}    if (getInstance(currentAccount, false) == this && {r_gift} != null) {{\n"
+              f"{ri2}        long lgCost = {r_gift}.stars;\n"
+              f"{ri2}        try {{\n"
+              f"{ri2}            if ({r_gift}.resell_amount != null && !{r_gift}.resell_amount.isEmpty()) {{\n"
+              f"{ri2}                lgCost = {r_gift}.getResellAmount(org.telegram.ui.Stars.AmountUtils.Currency.STARS).amount;\n"
+              f"{ri2}            }}\n"
+              f"{ri2}        }} catch (Throwable ignored) {{}}\n"
+              f"{ri2}        String lgTitle = ({r_gift}.title != null && !{r_gift}.title.isEmpty()) ? {r_gift}.title : \"Linvogram Collectible\";\n"
+              f"{ri2}        String lgSlug = {r_gift}.slug != null ? {r_gift}.slug : String.valueOf({r_gift}.id);\n"
+              f"{ri2}        String lgMsg = ({r_msg} != null && {r_msg}.text != null) ? {r_msg}.text : \"\";\n"
+              f"{ri2}        org.telegram.messenger.LinvogramRemote.spendStarsForNativeGift(currentAccount, lgCost, lgTitle, lgSlug, {r_gift}.num, true, {r_did}, lgMsg, {r_cb});\n"
+              f"{ri2}        return;\n"
+              f"{ri2}    }}\n"
+              f"{ri2}    buyResellingGift_lgorig({r_form}, {r_gift}, {r_did}, {r_msg}, {r_hide}, {r_cb});\n"
+              f"{ri2}}}\n"
+              f"{ri2}public void buyResellingGift_lgorig(TLRPC.TL_payments_paymentFormStarGift {r_form}, TL_stars.StarGift {r_gift}, long {r_did}, TLRPC.TL_textWithEntities {r_msg}, boolean {r_hide}, Utilities.Callback2<Boolean, String> {r_cb}) {{"
+          )
+          sct = sct[:m_brg.start()] + brg_repl + sct[m_brg.end():]
+          print("Hooked StarsController.buyResellingGift -> native Linvogram Collectible purchase!")
+
+          sc.write_text(sct, encoding="utf-8")
+          print("Patched StarsController.java -> native Linvogram Stars balance!")
+
+          # 7e. Native StarsIntroActivity: NO external browser redirect!
+          #     Sync live balance onResume() + add crisp floating "Gifts & NFTs Store" button that opens in-app WebView sheet
+          sia = ui_root / "Stars" / "StarsIntroActivity.java"
+          assert sia.exists(), "StarsIntroActivity.java not found"
+          siat = sia.read_text(encoding="utf-8")
+
+          # Sync live balance inside onResume()
+          m_sres = re.search(r'(public\s+void\s+onResume\s*\(\s*\)\s*\{\s*super\.onResume\(\);)', siat)
+          if m_sres:
+              siat = siat[:m_sres.end()] + "\n        org.telegram.messenger.LinvogramRemote.forceSyncStars(currentAccount);\n        updateBalance();" + siat[m_sres.end():]
+              print("Patched StarsIntroActivity.onResume() -> live balance sync!")
+
+          # Add crisp floating "Gifts & NFTs Store" button at bottom of createView()
+          m_cv = re.search(r'(public\s+View\s+createView\s*\(\s*Context\s+(\w+)\s*\)\s*\{)', siat)
+          assert m_cv is not None, "StarsIntroActivity.createView not found"
+          bs_cv = siat.find("{", m_cv.start())
+          depth_cv = 0
+          end_cv = -1
+          for idx_cv in range(bs_cv, len(siat)):
+              if siat[idx_cv] == "{": depth_cv += 1
+              elif siat[idx_cv] == "}":
+                  depth_cv -= 1
+                  if depth_cv == 0:
+                      end_cv = idx_cv
+                      break
+          assert end_cv != -1, "Could not find end of StarsIntroActivity.createView"
+          cv_body = siat[bs_cv:end_cv + 1]
+          ret_m = list(re.finditer(r'return\s+fragmentView\s*;', cv_body))
+          if ret_m:
+              last_ret = ret_m[-1]
+              abs_pos = bs_cv + last_ret.start()
+              btn_code = (
+                  "if (fragmentView instanceof android.widget.FrameLayout) {\n"
+                  "            android.widget.TextView lgStoreBtn = new android.widget.TextView(context);\n"
+                  "            lgStoreBtn.setText(\"🎁  Gifts & Collectible NFTs Store\");\n"
+                  "            lgStoreBtn.setTextColor(0xFFFFFFFF);\n"
+                  "            lgStoreBtn.setTypeface(AndroidUtilities.bold());\n"
+                  "            lgStoreBtn.setTextSize(android.util.TypedValue.COMPLEX_UNIT_DIP, 15);\n"
+                  "            lgStoreBtn.setGravity(android.view.Gravity.CENTER);\n"
+                  "            lgStoreBtn.setBackground(Theme.createRoundRectDrawable(AndroidUtilities.dp(12), 0xFF7C3AED));\n"
+                  "            lgStoreBtn.setElevation(AndroidUtilities.dp(6));\n"
+                  "            lgStoreBtn.setOnClickListener(v -> org.telegram.messenger.LinvogramRemote.showInAppStarsStore(getParentActivity(), currentAccount));\n"
+                  "            ((android.widget.FrameLayout) fragmentView).addView(lgStoreBtn, LayoutHelper.createFrame(LayoutHelper.MATCH_PARENT, 48, android.view.Gravity.BOTTOM | android.view.Gravity.CENTER_HORIZONTAL, 16, 0, 16, 18));\n"
+                  "        }\n        "
+              )
+              siat = siat[:abs_pos] + btn_code + siat[abs_pos:]
+              print("Patched StarsIntroActivity.createView() -> added in-app Gifts & Collectible NFTs Store button!")
+
+          sia.write_text(siat, encoding="utf-8")
 
           # 7c. Hook org.telegram.ui.Components.Text (skip constructors starting with this(...) or super(...))
           txt_cls = ui_root / "Components" / "Text.java"
