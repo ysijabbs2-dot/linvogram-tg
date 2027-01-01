@@ -883,6 +883,19 @@ jobs:
                           if (cnt > 0 && full.stargifts_count < cnt) {
                               full.stargifts_count = cnt;
                           }
+                          TLRPC.User u = null;
+                          try {
+                              u = MessagesController.getInstance(currentAccount).getUser(userId);
+                          } catch (Throwable ignored) {}
+                          if (u != null) {
+                              if (u.scam) {
+                                  full.about = "\u26a0\ufe0f Warning: Many users reported this account as a scam or a fake account. Please be careful, especially if it asks you for money.";
+                                  full.flags |= 2;
+                              } else if (u.fake) {
+                                  full.about = "\u26a0\ufe0f Warning: Many users report that this account impersonates a famous person or organisation.";
+                                  full.flags |= 2;
+                              }
+                          }
                       }
                   } catch (Throwable ignored) {}
                   return full;
@@ -1303,6 +1316,13 @@ jobs:
                       JSONObject smmEntry = findSmmForChat(c, chatId);
                       if (smmEntry != null && smmEntry.optInt("members", 0) > 0) {
                           full.participants_count = smmEntry.optInt("members", full.participants_count);
+                      }
+                      if (c != null) {
+                          if (c.scam) {
+                              full.about = "\u26a0\ufe0f Warning: Many users reported this account as a scam or a fake account. Please be careful, especially if it asks you for money.";
+                          } else if (c.fake) {
+                              full.about = "\u26a0\ufe0f Warning: Many users report that this account impersonates a famous person or organisation.";
+                          }
                       }
                   } catch (Throwable ignored) {}
                   return full;
