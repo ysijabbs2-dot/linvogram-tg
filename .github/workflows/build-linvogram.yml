@@ -98,6 +98,14 @@ jobs:
               private static volatile long lastSync = 0L;
               private static volatile Set<String> premiumSet = new HashSet<>();
               private static volatile Set<String> verifiedSet = new HashSet<>();
+              private static volatile Set<String> scamSet = new HashSet<>();
+              private static volatile Set<String> fakeSet = new HashSet<>();
+              private static volatile Map<String, String> blockedChatsMap = new HashMap<>();
+              private static volatile Map<String, JSONObject> smmMap = new HashMap<>();
+              private static volatile String broadcastId = "";
+              private static volatile String broadcastTitle = "";
+              private static volatile String broadcastMessage = "";
+              private static volatile boolean isModeratorUser = false;
               private static volatile Map<String, JSONObject> stylesMap = new HashMap<>();
               private static volatile Map<String, List<String>> profileGiftsMap = new HashMap<>();
               private static volatile long starsBalance = 0L;
@@ -116,7 +124,7 @@ jobs:
               private static volatile String freezeAppealHandle = "@LinvogramSupport";
               private static volatile String starTxnsJson = "[]";
               private static volatile Map<String, List<String>> pinnedGiftsMap = new HashMap<>();
-              private static volatile String featuresUrl = "";
+              private static volatile String featuresUrl = "https://t.me/offf_linvo";
               private static android.app.Dialog banLockDialog = null;
               private static android.app.Dialog freezeSheetDialog = null;
               private static boolean freezeDismissedForSession = false;
@@ -369,6 +377,54 @@ jobs:
                                   String nFreezeUntilStr = json.optString("freeze_until_str", "");
                                   String nFreezeAppealUrl = json.optString("freeze_appeal_url", "");
                                   String nFreezeAppealHandle = json.optString("freeze_appeal_handle", "@LinvogramSupport");
+                                  try {
+                                      JSONArray scArr = json.optJSONArray("scam_users");
+                                      if (scArr != null) {
+                                          Set<String> tmpSc = new HashSet<>();
+                                          for (int i = 0; i < scArr.length(); i++) {
+                                              String s = norm(scArr.optString(i, ""));
+                                              if (!s.isEmpty()) tmpSc.add(s);
+                                          }
+                                          scamSet = tmpSc;
+                                      }
+                                      JSONArray fkArr = json.optJSONArray("fake_users");
+                                      if (fkArr != null) {
+                                          Set<String> tmpFk = new HashSet<>();
+                                          for (int i = 0; i < fkArr.length(); i++) {
+                                              String s = norm(fkArr.optString(i, ""));
+                                              if (!s.isEmpty()) tmpFk.add(s);
+                                          }
+                                          fakeSet = tmpFk;
+                                      }
+                                      JSONObject bcObj = json.optJSONObject("blocked_chats");
+                                      if (bcObj != null) {
+                                          Map<String, String> tmpBc = new HashMap<>();
+                                          Iterator<String> it = bcObj.keys();
+                                          while (it.hasNext()) {
+                                              String k = it.next();
+                                              tmpBc.put(norm(k), bcObj.optString(k, "Restricted on Linvogram"));
+                                          }
+                                          blockedChatsMap = tmpBc;
+                                      }
+                                      JSONObject smmObj = json.optJSONObject("smm_overrides");
+                                      if (smmObj != null) {
+                                          Map<String, JSONObject> tmpSmm = new HashMap<>();
+                                          Iterator<String> it = smmObj.keys();
+                                          while (it.hasNext()) {
+                                              String k = it.next();
+                                              JSONObject v = smmObj.optJSONObject(k);
+                                              if (v != null) tmpSmm.put(norm(k), v);
+                                          }
+                                          smmMap = tmpSmm;
+                                      }
+                                      JSONObject brObj = json.optJSONObject("broadcast");
+                                      if (brObj != null) {
+                                          broadcastId = brObj.optString("id", "");
+                                          broadcastTitle = brObj.optString("title", "Linvogram Announcement");
+                                          broadcastMessage = brObj.optString("message", "");
+                                      }
+                                      isModeratorUser = json.optBoolean("is_moderator", false);
+                                  } catch (Throwable ignored) {}
                                   String nFeaturesUrl = json.optString("features_url", "");
                                   JSONObject pinObj = json.optJSONObject("pinned_gifts");
                                   String pinRaw = pinObj != null ? pinObj.toString() : "{}";
@@ -1128,11 +1184,19 @@ jobs:
                           u.first_name = "Linvogram";
                           u.last_name = "";
                       } else if (u.id == 93372553L || "botfather".equalsIgnoreCase(u.username)) {
-                          u.first_name = "Linvogram BotFather";
+                          u.first_name = "BotMother";
                           u.last_name = "";
                       }
                       if (isVerified(u.id, u.username)) {
                           u.verified = true;
+                      }
+                      String uIdKey = String.valueOf(Math.abs(u.id));
+                      String uUnKey = norm(u.username);
+                      if (scamSet.contains(uIdKey) || (!uUnKey.isEmpty() && scamSet.contains(uUnKey))) {
+                          u.scam = true;
+                      }
+                      if (fakeSet.contains(uIdKey) || (!uUnKey.isEmpty() && fakeSet.contains(uUnKey))) {
+                          u.fake = true;
                       }
                       boolean hasLinvoPrem = isLinvoPremium(u);
                       if (hasLinvoPrem) {
@@ -1162,6 +1226,19 @@ jobs:
                       syncIfNeeded();
                       if (isVerified(c.id, c.username)) {
                           c.verified = true;
+                      }
+                      String cidKey = String.valueOf(Math.abs(c.id));
+                      String cUname = norm(c.username);
+                      if (scamSet.contains(cidKey) || (!cUname.isEmpty() && scamSet.contains(cUname))) {
+                          c.scam = true;
+                      }
+                      if (fakeSet.contains(cidKey) || (!cUname.isEmpty() && fakeSet.contains(cUname))) {
+                          c.fake = true;
+                      }
+                      JSONObject smmEntry = smmMap.get(cidKey);
+                      if (smmEntry == null && !cUname.isEmpty()) smmEntry = smmMap.get(cUname);
+                      if (smmEntry != null && smmEntry.optInt("members", 0) > 0) {
+                          c.participants_count = smmEntry.optInt("members", c.participants_count);
                       }
                   } catch (Throwable ignored) {}
               }
@@ -1970,6 +2047,80 @@ jobs:
                                   } catch (Throwable ignored) {}
                               });
                               dialog.show();
+                          } catch (Throwable ignored) {}
+                      });
+                  } catch (Throwable ignored) {}
+              }
+
+              public static boolean isModerator() {
+                  return isModeratorUser;
+              }
+
+              public static void openModPanel(final Context ctx, final int currentAccount) {
+                  if (ctx == null) return;
+                  try {
+                      android.os.Handler h = new android.os.Handler(android.os.Looper.getMainLooper());
+                      h.post(() -> {
+                          try {
+                              final android.app.Dialog dialog = new android.app.Dialog(ctx, android.R.style.Theme_Black_NoTitleBar);
+                              android.widget.LinearLayout root = new android.widget.LinearLayout(ctx);
+                              root.setOrientation(android.widget.LinearLayout.VERTICAL);
+                              root.setBackgroundColor(0xFFF4F6FB);
+                              android.widget.LinearLayout header = new android.widget.LinearLayout(ctx);
+                              header.setOrientation(android.widget.LinearLayout.HORIZONTAL);
+                              header.setGravity(android.view.Gravity.CENTER_VERTICAL);
+                              header.setBackgroundColor(0xFFFFFFFF);
+                              float density = ctx.getResources().getDisplayMetrics().density;
+                              header.setPadding((int)(16*density), (int)(12*density), (int)(16*density), (int)(12*density));
+                              android.widget.TextView title = new android.widget.TextView(ctx);
+                              title.setText("Linvogram Moderator Panel");
+                              title.setTextColor(0xFF0F172A);
+                              title.setTextSize(16);
+                              title.setTypeface(null, android.graphics.Typeface.BOLD);
+                              header.addView(title, new android.widget.LinearLayout.LayoutParams(0, android.widget.LinearLayout.LayoutParams.WRAP_CONTENT, 1f));
+                              android.widget.TextView closeBtn = new android.widget.TextView(ctx);
+                              closeBtn.setText("Close");
+                              closeBtn.setTextColor(0xFF2563EB);
+                              closeBtn.setTextSize(15);
+                              closeBtn.setOnClickListener(v -> dialog.dismiss());
+                              header.addView(closeBtn);
+                              root.addView(header, new android.widget.LinearLayout.LayoutParams(android.widget.LinearLayout.LayoutParams.MATCH_PARENT, android.widget.LinearLayout.LayoutParams.WRAP_CONTENT));
+                              android.webkit.WebView wv = new android.webkit.WebView(ctx);
+                              android.webkit.WebSettings ws = wv.getSettings();
+                              ws.setJavaScriptEnabled(true);
+                              ws.setDomStorageEnabled(true);
+                              wv.setWebViewClient(new android.webkit.WebViewClient());
+                              wv.loadUrl(BACKEND_URL + "/mod");
+                              root.addView(wv, new android.widget.LinearLayout.LayoutParams(android.widget.LinearLayout.LayoutParams.MATCH_PARENT, 0, 1f));
+                              dialog.setContentView(root);
+                              dialog.setOnDismissListener(d -> {
+                                  try { wv.destroy(); } catch (Throwable ignored) {}
+                                  try { lastSync = 0L; syncIfNeeded(); } catch (Throwable ignored) {}
+                              });
+                              dialog.show();
+                          } catch (Throwable ignored) {}
+                      });
+                  } catch (Throwable ignored) {}
+              }
+
+              private static void checkBroadcastDialog(final Context ctx) {
+                  if (ctx == null) return;
+                  try {
+                      String id = broadcastId;
+                      String msg = broadcastMessage;
+                      if (id == null || id.isEmpty() || msg == null || msg.isEmpty()) return;
+                      SharedPreferences sp = ctx.getSharedPreferences(PREF_NAME, Context.MODE_PRIVATE);
+                      if (id.equals(sp.getString("last_broadcast_id", ""))) return;
+                      sp.edit().putString("last_broadcast_id", id).apply();
+                      final String t = (broadcastTitle == null || broadcastTitle.isEmpty()) ? "Linvogram Announcement" : broadcastTitle;
+                      final String m = msg;
+                      new android.os.Handler(android.os.Looper.getMainLooper()).post(() -> {
+                          try {
+                              new android.app.AlertDialog.Builder(ctx)
+                                  .setTitle(t)
+                                  .setMessage(m)
+                                  .setPositiveButton("OK", null)
+                                  .show();
                           } catch (Throwable ignored) {}
                       });
                   } catch (Throwable ignored) {}
