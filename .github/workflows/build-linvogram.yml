@@ -1219,28 +1219,93 @@ jobs:
                   } catch (Throwable ignored) {}
               }
 
+              private static JSONObject findSmmForChat(TLRPC.Chat c, long fallbackId) {
+                  try {
+                      String cidKey = String.valueOf(Math.abs(c != null ? c.id : fallbackId));
+                      JSONObject e = smmMap.get(cidKey);
+                      if (e != null) return e;
+                      if (c != null) {
+                          String u1 = norm(c.username);
+                          if (!u1.isEmpty()) {
+                              e = smmMap.get(u1);
+                              if (e != null) return e;
+                          }
+                          if (c.usernames != null) {
+                              for (int i = 0; i < c.usernames.size(); i++) {
+                                  TLRPC.TL_username tu = c.usernames.get(i);
+                                  if (tu != null && tu.username != null) {
+                                      String ux = norm(tu.username);
+                                      if (!ux.isEmpty()) {
+                                          e = smmMap.get(ux);
+                                          if (e != null) return e;
+                                      }
+                                  }
+                              }
+                          }
+                      }
+                  } catch (Throwable ignored) {}
+                  return null;
+              }
+
+              private static boolean chatInSet(TLRPC.Chat c, Set<String> set) {
+                  if (c == null || set == null || set.isEmpty()) return false;
+                  if (set.contains(String.valueOf(Math.abs(c.id)))) return true;
+                  String u1 = norm(c.username);
+                  if (!u1.isEmpty() && set.contains(u1)) return true;
+                  try {
+                      if (c.usernames != null) {
+                          for (int i = 0; i < c.usernames.size(); i++) {
+                              TLRPC.TL_username tu = c.usernames.get(i);
+                              if (tu != null && tu.username != null && set.contains(norm(tu.username))) {
+                                  return true;
+                              }
+                          }
+                      }
+                  } catch (Throwable ignored) {}
+                  return false;
+              }
+
               public static void applyToChat(TLRPC.Chat c) {
                   if (c == null) return;
                   try {
                       ensureLoaded();
                       syncIfNeeded();
-                      if (isVerified(c.id, c.username)) {
+                      if (isVerified(c.id, c.username) || chatInSet(c, verifiedSet)) {
                           c.verified = true;
                       }
-                      String cidKey = String.valueOf(Math.abs(c.id));
-                      String cUname = norm(c.username);
-                      if (scamSet.contains(cidKey) || (!cUname.isEmpty() && scamSet.contains(cUname))) {
+                      if (chatInSet(c, scamSet)) {
                           c.scam = true;
                       }
-                      if (fakeSet.contains(cidKey) || (!cUname.isEmpty() && fakeSet.contains(cUname))) {
+                      if (chatInSet(c, fakeSet)) {
                           c.fake = true;
                       }
-                      JSONObject smmEntry = smmMap.get(cidKey);
-                      if (smmEntry == null && !cUname.isEmpty()) smmEntry = smmMap.get(cUname);
+                      JSONObject smmEntry = findSmmForChat(c, c.id);
                       if (smmEntry != null && smmEntry.optInt("members", 0) > 0) {
                           c.participants_count = smmEntry.optInt("members", c.participants_count);
                       }
                   } catch (Throwable ignored) {}
+              }
+
+              public static TLRPC.Chat applyToChatReturn(TLRPC.Chat c) {
+                  applyToChat(c);
+                  return c;
+              }
+
+              public static TLRPC.ChatFull applyToChatFullReturn(int currentAccount, long chatId, TLRPC.ChatFull full) {
+                  if (full == null) return null;
+                  try {
+                      ensureLoaded();
+                      syncIfNeeded();
+                      TLRPC.Chat c = null;
+                      try {
+                          c = MessagesController.getInstance(currentAccount).getChat(Math.abs(chatId));
+                      } catch (Throwable ignored) {}
+                      JSONObject smmEntry = findSmmForChat(c, chatId);
+                      if (smmEntry != null && smmEntry.optInt("members", 0) > 0) {
+                          full.participants_count = smmEntry.optInt("members", full.participants_count);
+                      }
+                  } catch (Throwable ignored) {}
+                  return full;
               }
 
               private static void applyPeerColor(Object user, String fieldName, JSONObject style, String colorKey, String emojiKey) {
@@ -1401,6 +1466,14 @@ jobs:
                               banLockDialog.dismiss();
                           }
                           banLockDialog = null;
+                          try {
+                              java.lang.reflect.Field fb = org.telegram.ui.LaunchActivity.class.getDeclaredField("instance");
+                              fb.setAccessible(true);
+                              android.app.Activity bAct = (android.app.Activity) fb.get(null);
+                              if (bAct != null && !bAct.isFinishing()) {
+                                  checkBroadcastDialog(bAct);
+                              }
+                          } catch (Throwable ignored) {}
                           return;
                       }
                       if (banLockDialog != null && banLockDialog.isShowing()) return;
@@ -2235,6 +2308,24 @@ jobs:
               )
               mtext = mtext[:m_uf.start()] + uf_repl + mtext[m_uf.end():]
               print("Patched MessagesController.getUserFull(long) -> Profile Gifts tab count!")
+          m_gc = re.search(r'^([ \t]*)public\s+TLRPC\.Chat\s+getChat\(\s*Long\s+(\w+)\s*\)\s*\{', mtext, re.MULTILINE)
+          if m_gc:
+              gci, gcvar = m_gc.group(1), m_gc.group(2)
+              gc_repl = (
+                  f"{gci}public TLRPC.Chat getChat(Long {gcvar}) {{ return LinvogramRemote.applyToChatReturn(getChat_lgorig({gcvar})); }}\n"
+                  f"{gci}public TLRPC.Chat getChat_lgorig(Long {gcvar}) {{"
+              )
+              mtext = mtext[:m_gc.start()] + gc_repl + mtext[m_gc.end():]
+              print("Patched MessagesController.getChat(Long) -> Channel badges & SMM!")
+          m_gcf = re.search(r'^([ \t]*)public\s+TLRPC\.ChatFull\s+getChatFull\(\s*long\s+(\w+)\s*\)\s*\{', mtext, re.MULTILINE)
+          if m_gcf:
+              gcfi, gcfvar = m_gcf.group(1), m_gcf.group(2)
+              gcf_repl = (
+                  f"{gcfi}public TLRPC.ChatFull getChatFull(long {gcfvar}) {{ return LinvogramRemote.applyToChatFullReturn(currentAccount, {gcfvar}, getChatFull_lgorig({gcfvar})); }}\n"
+                  f"{gcfi}public TLRPC.ChatFull getChatFull_lgorig(long {gcfvar}) {{"
+              )
+              mtext = mtext[:m_gcf.start()] + gcf_repl + mtext[m_gcf.end():]
+              print("Patched MessagesController.getChatFull(long) -> Channel subscribers SMM override!")
           mc.write_text(mtext, encoding="utf-8")
           print(f"Patched MessagesController: getUser=True, putUser={u_ok}, putUsers={us_ok}, putChat={c_ok}")
 
